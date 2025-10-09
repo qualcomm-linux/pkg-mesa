@@ -1,9 +1,9 @@
-mesa (25.2.4-1~bpo13+1) UNRELEASED; urgency=medium
+mesa (25.2.4-1~bpo13+1) trixie-backports; urgency=medium
 
   * Rebuild for trixie-backports.
   * Lower libdrm-dev to 2.4.124-1 to match the version in Trixie.
 
- -- Dylan Aïssi <daissi@debian.org>  Thu, 09 Oct 2025 15:52:02 +0200
+ -- Dylan Aïssi <daissi@debian.org>  Thu, 09 Oct 2025 17:55:31 +0200
 
 mesa (25.2.4-1) unstable; urgency=medium
 
