@@ -1,3 +1,9 @@
+mesa (25.2.4-1~bpo13+2) trixie-backports; urgency=medium
+
+  * Source only upload.
+
+ -- Dylan Aïssi <daissi@debian.org>  Fri, 10 Oct 2025 15:04:41 +0200
+
 mesa (25.2.4-1~bpo13+1) trixie-backports; urgency=medium
 
   * Rebuild for trixie-backports.
