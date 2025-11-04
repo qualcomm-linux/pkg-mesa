@@ -1510,7 +1510,7 @@ tu6_emit_gmem_stores(struct tu_cmd_buffer *cmd,
             scissor_emitted = true;
          }
          tu_store_gmem_attachment<CHIP>(cmd, cs, resolve_group, a, a,
-                                  fb->layers, subpass->multiview_mask,
+                                  fb->layers, att->used_views,
                                   cond_exec_allowed);
       }
    }
@@ -6361,6 +6361,18 @@ tu6_build_depth_plane_z_mode(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
    if (zmode == A6XX_EARLY_Z && fs_kill_fragments &&
        cmd->state.occlusion_query_may_be_running)
       zmode = A6XX_EARLY_Z_LATE_Z;
+
+   VkCompareOp compare_op =
+      cmd->vk.dynamic_graphics_state.ds.depth.compare_op;
+   /* This state combination wedges something in GPU causing hang.
+    * Forcing A6XX_LATE_Z prevents it. Prop driver does the same.
+    */
+   if (zmode == A6XX_EARLY_Z_LATE_Z && !depth_write &&
+       cmd->state.occlusion_query_may_be_running &&
+       (compare_op == VK_COMPARE_OP_ALWAYS ||
+        compare_op == VK_COMPARE_OP_NEVER)) {
+      zmode = A6XX_LATE_Z;
+   }
 
    if (zmode == A6XX_EARLY_Z_LATE_Z &&
        (cmd->state.stencil_written_on_depth_fail || fs->fs.per_samp ||

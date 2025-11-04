@@ -6196,8 +6196,19 @@ radv_get_ia_multi_vgt_param(struct radv_cmd_buffer *cmd_buffer, bool instanced_d
       /* Hawaii hangs if instancing is enabled and WD_SWITCH_ON_EOP is 0.
        * We don't know that for indirect drawing, so treat it as
        * always problematic. */
-      if (gpu_info->family == CHIP_HAWAII && (instanced_draw || indirect_draw))
-         wd_switch_on_eop = true;
+      if (gpu_info->family == CHIP_HAWAII) {
+         if (instanced_draw || indirect_draw)
+            wd_switch_on_eop = true;
+
+         /* Mitigate a GPU hang in Dota 2 and Rise of the Tomb Raider.
+          * This workaround is not documented by AMD and may not be correct.
+          * Further investigation is necessary to understand it better.
+          */
+         if (topology == V_008958_DI_PT_TRILIST) {
+            ia_switch_on_eop = true;
+            wd_switch_on_eop = true;
+         }
+      }
 
       /* Performance recommendation for 4 SE Gfx7-8 parts if
        * instances are smaller than a primgroup.
@@ -12108,6 +12119,8 @@ radv_dgc_execute_ib(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedCommand
    const uint64_t main_ib_va = ib_va + radv_get_indirect_main_cmdbuf_offset(pGeneratedCommandsInfo);
    const uint64_t main_trailer_va = ib_va + radv_get_indirect_main_trailer_offset(pGeneratedCommandsInfo);
 
+   radeon_check_space(device->ws, cmd_buffer->cs, 64);
+
    device->ws->cs_chain_dgc_ib(cmd_buffer->cs, main_ib_va, cmdbuf_size >> 2, main_trailer_va,
                                cmd_buffer->state.predicating);
 
@@ -12208,6 +12221,8 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
    }
 
    if (!radv_cmd_buffer_uses_mec(cmd_buffer)) {
+      radeon_check_space(device->ws, cmd_buffer->cs, 2);
+
       radeon_begin(cmd_buffer->cs);
       radeon_emit(PKT3(PKT3_PFP_SYNC_ME, 0, cmd_buffer->state.predicating));
       radeon_emit(0);
