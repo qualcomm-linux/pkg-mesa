@@ -1,4 +1,4 @@
-mesa (26.1.2-1~bpo13+1) UNRELEASED; urgency=medium
+mesa (26.1.2-1~bpo13+1) trixie-backports; urgency=medium
 
   [ Dylan Aïssi ]
   * Rebuild for trixie-backports. (Closes: #1132617)
@@ -9,7 +9,7 @@ mesa (26.1.2-1~bpo13+1) UNRELEASED; urgency=medium
   * Lower LLVM toolchain to 19 to match the version in Trixie
   * Use spirv-tools instead of spirv-tools-dev, the latter is not in Trixie
 
- -- Dylan Aïssi <daissi@debian.org>  Tue, 07 Jul 2026 14:00:26 +0200
+ -- Dylan Aïssi <daissi@debian.org>  Tue, 07 Jul 2026 14:41:00 +0200
 
 mesa (26.1.2-1) unstable; urgency=medium
 
