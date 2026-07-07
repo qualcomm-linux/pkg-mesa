@@ -1,4 +1,4 @@
-/* Copyright 2022 Advanced Micro Devices, Inc.
+/* Copyright 2022-2025 Advanced Micro Devices, Inc.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -374,7 +374,7 @@ enum vpe_status vpe_check_output_support(struct vpe *vpe, const struct vpe_build
     cdc_be = vpe_priv->resource.cdc_be[0];
 
     // swizzle mode
-    support = vpec->funcs->check_swmode_support(vpec, surface_info->swizzle);
+    support = vpec->funcs->check_output_swmode_support(vpec, surface_info);
     if (!support) {
         vpe_log("output swizzle mode not supported %d\n", surface_info->swizzle);
         return VPE_STATUS_SWIZZLE_NOT_SUPPORTED;
@@ -430,7 +430,7 @@ enum vpe_status vpe_check_output_support(struct vpe *vpe, const struct vpe_build
         params.format              = surface_info->format;
         params.swizzle_mode        = surface_info->swizzle;
         params.scan                = VPE_SCAN_PATTERN_0_DEGREE;
-        support = vpe->cap_funcs->get_dcc_compression_output_cap(vpe, &params, &cap);
+        support = vpe_priv->pub.check_funcs.get_dcc_compression_output_cap(&params, &cap);
         if (!support) {
             vpe_log("output dcc not supported\n");
             return VPE_STATUS_OUTPUT_DCC_NOT_SUPPORTED;
@@ -438,15 +438,15 @@ enum vpe_status vpe_check_output_support(struct vpe *vpe, const struct vpe_build
     }
 
     // pixel format
-    support = cdc_be->funcs->check_output_format(cdc_be, surface_info->format);
+    support = vpe_priv->pub.check_funcs.check_output_format(surface_info->format);
     if (!support) {
         vpe_log("output pixel format not supported %d\n", (int)surface_info->format);
         return VPE_STATUS_PIXEL_FORMAT_NOT_SUPPORTED;
     }
 
     // color space value
-    support = vpe_priv->resource.check_output_color_space(
-        vpe_priv, surface_info->format, &surface_info->cs);
+    support =
+        vpe_priv->pub.check_funcs.check_output_color_space(surface_info->format, &surface_info->cs);
     if (!support) {
         vpe_log("output color space not supported fmt: %d, "
                 "encoding: %d, cositing: %d, gamma: %d, range: %d, primaries: %d\n",
@@ -478,7 +478,7 @@ enum vpe_status vpe_check_input_support(struct vpe *vpe, const struct vpe_stream
     cdc_fe = vpe_priv->resource.cdc_fe[0];
 
     // swizzle mode
-    support = vpec->funcs->check_swmode_support(vpec, surface_info->swizzle);
+    support = vpec->funcs->check_input_swmode_support(vpec, surface_info);
     if (!support) {
         vpe_log("input swizzle mode not supported %d\n", surface_info->swizzle);
         return VPE_STATUS_SWIZZLE_NOT_SUPPORTED;
@@ -533,7 +533,7 @@ enum vpe_status vpe_check_input_support(struct vpe *vpe, const struct vpe_stream
         params.format              = surface_info->format;
         params.swizzle_mode        = surface_info->swizzle;
 
-        support = vpe->cap_funcs->get_dcc_compression_input_cap(vpe, &params, &cap);
+        support = vpe_priv->pub.check_funcs.get_dcc_compression_input_cap(&params, &cap);
         //only support non dual plane formats
         if (!support) {
             vpe_log("input internal dcc not supported\n");
@@ -542,15 +542,15 @@ enum vpe_status vpe_check_input_support(struct vpe *vpe, const struct vpe_stream
     }
 
     // pixel format
-    support = cdc_fe->funcs->check_input_format(cdc_fe, surface_info->format);
+    support = vpe_priv->pub.check_funcs.check_input_format(surface_info->format);
     if (!support) {
         vpe_log("input pixel format not supported %d\n", (int)surface_info->format);
         return VPE_STATUS_PIXEL_FORMAT_NOT_SUPPORTED;
     }
 
     // color space value
-    support = vpe_priv->resource.check_input_color_space(
-        vpe_priv, surface_info->format, &surface_info->cs);
+    support =
+        vpe_priv->pub.check_funcs.check_input_color_space(surface_info->format, &surface_info->cs);
     if (!support) {
         vpe_log("input color space not supported fmt: %d, "
                 "encoding: %d, cositing: %d, gamma: %d, range: %d, primaries: %d\n",
@@ -631,5 +631,37 @@ enum vpe_status vpe_check_tone_map_support(
         status = VPE_STATUS_BAD_TONE_MAP_PARAMS;
     }
     return status;
+}
+
+enum vpe_status vpe_check_blending_support(
+    struct vpe *vpe, const struct vpe_stream *stream, uint32_t stream_idx)
+{
+    enum vpe_status  result   = VPE_STATUS_OK;
+    struct vpe_priv *vpe_priv = container_of(vpe, struct vpe_priv, pub);
+
+    /* if top-bottom blending is not supported,
+     * the 1st stream still can support blending with background,
+     * however, the 2nd stream and onward can not enable blending.
+     */
+    if (stream_idx && stream->blend_info.blending &&
+        !vpe_priv->pub.caps->color_caps.mpc.top_bottom_blending) {
+        result = VPE_STATUS_ALPHA_BLENDING_NOT_SUPPORTED;
+    }
+    return result;
+}
+
+// Returns the smallest number greater than (or equal to) seg_size divisible by alignment
+uint32_t vpe_align_seg(uint32_t seg_size, uint32_t alignment)
+{
+    VPE_ASSERT(alignment != 0);
+
+    uint32_t aligned_size = seg_size;
+    if (alignment != 0) {
+        uint32_t rem = seg_size % alignment;
+        if (rem != 0) {
+            aligned_size = seg_size + alignment - rem;
+        }
+    }
+    return aligned_size;
 }
 

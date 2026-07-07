@@ -99,7 +99,7 @@ struct r600_shader {
 	unsigned		max_arrays;
 	unsigned		num_arrays;
 	unsigned		vs_as_es;
-	unsigned		vs_as_ls;
+	bool			vs_as_ls;
 	unsigned		vs_as_gs_a;
 	unsigned                tes_as_es;
 	unsigned                tcs_prim_mode;
@@ -126,6 +126,7 @@ union r600_shader_key {
 		unsigned        image_size_const_offset:5;
 		unsigned	color_two_side:1;
 		unsigned	alpha_to_one:1;
+		unsigned	alpha_to_one_and_coverage:1;
 		unsigned        apply_sample_id_mask:1;
 		unsigned        dual_source_blend:1;
 	} ps;

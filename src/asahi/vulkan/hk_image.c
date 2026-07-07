@@ -40,11 +40,10 @@ hk_get_image_plane_format_features(struct hk_physical_device *pdev,
 {
    VkFormatFeatureFlags2 features = 0;
 
-   /* These optional formats need custom borders for opaque black, so hide for
+   /* This optional format needs hacks for opaque black, so hide for
     * performance. We might specially enable this for Proton / behind a driconf.
     */
-   if (vk_format == VK_FORMAT_A8_UNORM_KHR ||
-       vk_format == VK_FORMAT_B4G4R4A4_UNORM_PACK16)
+   if (vk_format == VK_FORMAT_A8_UNORM_KHR)
       return 0;
 
    enum pipe_format p_format = hk_format_to_pipe_format(vk_format);
@@ -437,7 +436,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       maxArraySize = 1;
       break;
    default:
-      unreachable("Invalid image type");
+      UNREACHABLE("Invalid image type");
    }
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
       maxArraySize = 1;
@@ -500,7 +499,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
          tiling_has_explicit_layout = false;
          break;
       default:
-         unreachable("Unsupported VkImageTiling");
+         UNREACHABLE("Unsupported VkImageTiling");
       }
 
       switch (external_info->handleType) {
@@ -722,7 +721,7 @@ hk_map_tiling(struct hk_device *dev, const VkImageCreateInfo *info,
       return ail_drm_modifier_to_tiling(modifier);
 
    default:
-      unreachable("invalid tiling");
+      UNREACHABLE("invalid tiling");
    }
 }
 
@@ -741,7 +740,7 @@ hk_map_compression(struct hk_device *dev, const VkImageCreateInfo *info,
       return ail_is_drm_modifier_compressed(modifier);
 
    default:
-      unreachable("invalid tiling");
+      UNREACHABLE("invalid tiling");
    }
 }
 
@@ -985,18 +984,9 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
    struct hk_image *image;
    VkResult result;
 
-#ifdef HK_USE_WSI_PLATFORM
-   /* Ignore swapchain creation info on Android. Since we don't have an
-    * implementation in Mesa, we're guaranteed to access an Android object
-    * incorrectly.
-    */
-   const VkImageSwapchainCreateInfoKHR *swapchain_info =
-      vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
-   if (swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE) {
-      return wsi_common_create_swapchain_image(
-         &pdev->wsi_device, pCreateInfo, swapchain_info->swapchain, pImage);
-   }
-#endif
+   if (wsi_common_is_swapchain_image(pCreateInfo))
+      return wsi_common_create_swapchain_image(&pdev->wsi_device, pCreateInfo,
+                                               pImage);
 
    image = vk_zalloc2(&dev->vk.alloc, pAllocator, sizeof(*image), 8,
                       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -1338,7 +1328,7 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
                              *offset_B,
                              plane->nil.pte_kind);
 #endif
-      unreachable("todo");
+      UNREACHABLE("todo");
    } else {
       plane->addr = mem->bo->va->addr + *offset_B;
       plane->map = agx_bo_map(mem->bo) + *offset_B;
@@ -1646,7 +1636,7 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
                    extent.width * src_block_B);
          }
       } else if (!src_tiled) {
-         unreachable("todo");
+         UNREACHABLE("todo");
 #if 0
          fdl6_memcpy_linear_to_tiled(
             dst_offset.x, dst_offset.y, extent.width, extent.height, dst,
@@ -1655,7 +1645,7 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
             &device->physical_device->ubwc_config);
 #endif
       } else if (!dst_tiled) {
-         unreachable("todo");
+         UNREACHABLE("todo");
 #if 0
          fdl6_memcpy_tiled_to_linear(
             src_offset.x, src_offset.y, extent.width, extent.height,

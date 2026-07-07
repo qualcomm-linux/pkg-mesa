@@ -60,6 +60,7 @@ extern "C" {
 #define MAX_LINE_SIZE 1024 // without 16 pixels for the seams
 #define MAX_LINE_CNT  4
 
+#define VPE_NO_ALIGNMENT 1
 enum vpe_cmd_ops {
     VPE_CMD_OPS_BLENDING,
     VPE_CMD_OPS_BG,
@@ -79,6 +80,11 @@ enum vpe_cmd_type {
 enum vpe_stream_type {
     VPE_STREAM_TYPE_INPUT,
     VPE_STREAM_TYPE_BG_GEN,
+};
+
+enum lut3d_type {
+    LUT3D_TYPE_NONE,
+    LUT3D_TYPE_CPU,
 };
 
 /** this represents a segement context.
@@ -111,7 +117,8 @@ struct vpe_cmd_info {
     uint16_t              num_outputs;
     struct vpe_cmd_output outputs[MAX_OUTPUT_PIPE];
 
-    bool tm_enabled;
+    enum lut3d_type lut3d_type;
+
     bool insert_start_csync;
     bool insert_end_csync;
 };
@@ -273,8 +280,19 @@ struct vpe_priv {
     uint16_t vpe_num_instance;
     bool     collaboration_mode;
     enum vpe_expansion_mode expansion_mode;
+    const struct vpe_engine       *engine_handle; /**< vpe engine instance */
 };
 
+/** internal vpe engine instance */
+struct vpe_engine_priv {
+    struct vpe_engine pub; /**< public member */
+
+    /** internal */
+    struct vpe_init_data           init;        /**< vpe init data */
+    uint8_t                        ver_major;   /**< vpe major version */
+    uint8_t                        ver_minor;   /**< vpe minor version */
+    uint8_t                        ver_rev;     /**< vpe revision version */
+};
 #ifdef __cplusplus
 }
 #endif

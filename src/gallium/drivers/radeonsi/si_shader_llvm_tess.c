@@ -18,7 +18,7 @@ static LLVMValueRef si_nir_load_tcs_varyings(struct ac_shader_abi *abi, LLVMType
 
    assert(ctx->shader->key.ge.opt.same_patch_vertices);
 
-   uint8_t semantic = info->input[driver_location].semantic;
+   uint8_t semantic = info->input_semantic[driver_location];
    /* Load the TCS input from a VGPR. */
    unsigned func_param = ctx->args->ac.tcs_rel_ids.arg_index + 1 +
       si_shader_io_get_unique_index(semantic) * 4;
@@ -29,7 +29,7 @@ static LLVMValueRef si_nir_load_tcs_varyings(struct ac_shader_abi *abi, LLVMType
       value[i] = LLVMBuildBitCast(ctx->ac.builder, value[i], type, "");
    }
 
-   return ac_build_varying_gather_values(&ctx->ac, value, num_components, component);
+   return ac_build_gather_values(&ctx->ac, value + component, num_components);
 }
 
 void si_llvm_ls_build_end(struct si_shader_context *ctx)
