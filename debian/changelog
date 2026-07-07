@@ -1,8 +1,15 @@
 mesa (26.1.2-1~bpo13+1) UNRELEASED; urgency=medium
 
-  * Rebuild for trixie-backports.
+  [ Dylan Aïssi ]
+  * Rebuild for trixie-backports. (Closes: #1132617)
+  * Lower libdrm-dev to 2.4.124-1 to match the version in Trixie
+  * Bump directx-headers-dev to the minimum 1.619.1
 
- -- Dylan Aïssi <daissi@debian.org>  Tue, 07 Jul 2026 11:50:28 +0200
+  [ Dmitry Baryshkov ]
+  * Lower LLVM toolchain to 19 to match the version in Trixie
+  * Use spirv-tools instead of spirv-tools-dev, the latter is not in Trixie
+
+ -- Dylan Aïssi <daissi@debian.org>  Tue, 07 Jul 2026 14:00:26 +0200
 
 mesa (26.1.2-1) unstable; urgency=medium
 
