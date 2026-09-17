@@ -260,7 +260,11 @@ nvk_push_draw_state_init(struct nvk_queue *queue, struct nv_push *p)
 
    /* Initialize tessellation parameters */
    P_IMMD(p, NV9097, SET_MME_SHADOW_SCRATCH(NVK_MME_SCRATCH_TESS_PARAMS), 0);
-   P_IMMD(p, NV9097, SET_TESSELLATION_PARAMETERS, {});
+   P_IMMD(p, NV9097, SET_TESSELLATION_PARAMETERS, {
+      .domain_type = DOMAIN_TYPE_ISOLINE,
+      .spacing = SPACING_INTEGER,
+      .output_primitives = OUTPUT_PRIMITIVES_LINES,
+   });
 
    P_IMMD(p, NV9097, SET_RENDER_ENABLE_C, MODE_TRUE);
 
@@ -2186,7 +2190,37 @@ const struct nvk_mme_test_case nvk_mme_set_tess_params_tests[] = {{
       },
       { }
    },
-}, {}};
+},
+{
+   /* Test expected default state */
+   .init = (struct nvk_mme_mthd_data[]) {
+      {
+         NVK_SET_MME_SCRATCH(TESS_PARAMS),
+         NVK_MME_TESS_STATE(TRIANGLE, INTEGER, 0)
+      },
+      { }
+   },
+   .params = (uint32_t[]) {
+      NVK_MME_VAL_MASK(0, 0xffff)
+   },
+   .expected = (struct nvk_mme_mthd_data[]) {
+      {
+         NVK_SET_MME_SCRATCH(TESS_PARAMS),
+         NVK_MME_FULL_TESS_STATE(
+            NVDEF(NV9097, SET_TESSELLATION_PARAMETERS, DOMAIN_TYPE, ISOLINE) |
+            NVDEF(NV9097, SET_TESSELLATION_PARAMETERS, SPACING, INTEGER),
+            NVDEF(NV9097, SET_TESSELLATION_PARAMETERS, DOMAIN_TYPE, ISOLINE) |
+            NVDEF(NV9097, SET_TESSELLATION_PARAMETERS, SPACING, INTEGER)
+         )
+      },
+      {
+         NV9097_SET_TESSELLATION_PARAMETERS,
+         NVK_MME_TESS_PARAMS(ISOLINE, INTEGER, LINES)
+      },
+      { }
+   },
+},
+{}};
 
 void
 nvk_cmd_flush_gfx_shaders(struct nvk_cmd_buffer *cmd)
@@ -5083,22 +5117,31 @@ nvk_CmdDrawIndirect(VkCommandBuffer commandBuffer,
       P_INLINE_DATA(p, stride);
    } else {
       const uint32_t max_draws_per_push =
-         ((NV_PUSH_MAX_COUNT - 3) * 4) / stride;
+         MAX2(((NV_PUSH_MAX_COUNT - 3) * 4) / stride, 1);
 
       uint64_t draw_addr = vk_buffer_address(&buffer->vk, offset);
       while (drawCount) {
          const uint32_t count = MIN2(drawCount, max_draws_per_push);
 
+         uint64_t range;
+         uint32_t ignored;
+         if (count > 1) {
+            range = count * (uint64_t)stride;
+            ignored = (stride - sizeof(VkDrawIndirectCommand)) / 4;
+         } else {
+            range = sizeof(VkDrawIndirectCommand);
+            ignored = 0;
+         }
+
          struct nv_push *p = nvk_cmd_buffer_push(cmd, 3);
          P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDIRECT));
          P_INLINE_DATA(p, count);
-         P_INLINE_DATA(p, (stride - sizeof(VkDrawIndirectCommand)) / 4);
+         P_INLINE_DATA(p, ignored);
 
-         uint64_t range = count * (uint64_t)stride;
          nv_push_update_count(p, range / 4);
          nvk_cmd_buffer_push_indirect(cmd, draw_addr, range);
 
-         draw_addr += range;
+         draw_addr += count * (uint64_t)stride;
          drawCount -= count;
       }
    }
@@ -5183,22 +5226,31 @@ nvk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer,
       P_INLINE_DATA(p, stride);
    } else {
       const uint32_t max_draws_per_push =
-         ((NV_PUSH_MAX_COUNT - 3) * 4) / stride;
+         MAX2(((NV_PUSH_MAX_COUNT - 3) * 4) / stride, 1);
 
       uint64_t draw_addr = vk_buffer_address(&buffer->vk, offset);
       while (drawCount) {
          const uint32_t count = MIN2(drawCount, max_draws_per_push);
 
+         uint64_t range;
+         uint32_t ignored;
+         if (count > 1) {
+            range = count * (uint64_t)stride;
+            ignored = (stride - sizeof(VkDrawIndexedIndirectCommand)) / 4;
+         } else {
+            range = sizeof(VkDrawIndexedIndirectCommand);
+            ignored = 0;
+         }
+
          struct nv_push *p = nvk_cmd_buffer_push(cmd, 3);
          P_1INC(p, NV9097, CALL_MME_MACRO(NVK_MME_DRAW_INDEXED_INDIRECT));
          P_INLINE_DATA(p, count);
-         P_INLINE_DATA(p, (stride - sizeof(VkDrawIndexedIndirectCommand)) / 4);
+         P_INLINE_DATA(p, ignored);
 
-         uint64_t range = count * (uint64_t)stride;
          nv_push_update_count(p, range / 4);
          nvk_cmd_buffer_push_indirect(cmd, draw_addr, range);
 
-         draw_addr += range;
+         draw_addr += count * (uint64_t)stride;
          drawCount -= count;
       }
    }

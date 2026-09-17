@@ -1866,6 +1866,10 @@ struct anv_instance {
     bool                                        disable_lto;
     enum brw_divergent_atomics_flags            enable_opt_divergent_atomics;
 
+    bool                                        slm_robust_vectorization;
+
+    bool                                        r11g11b10_atomic_swap_wa;
+
     /**
      * Ray tracing configuration.
      */
@@ -2291,6 +2295,7 @@ struct anv_gfx_dynamic_state {
    struct {
       uint32_t DerefBlockSize;
       uint32_t PointWidthSource;
+      bool     LastPixelEnable;
       float    LineWidth;
       uint32_t TriangleStripListProvokingVertexSelect;
       uint32_t LineStripListProvokingVertexSelect;
@@ -3503,6 +3508,9 @@ struct anv_storage_image_descriptor {
 
    /** Image Format (enum isl_format) */
    uint32_t format;
+
+   /** Image View VkImageSubresourceRange::baseArrayLayer */
+   uint32_t min_array_element;
 };
 
 /** Struct representing a address/range descriptor

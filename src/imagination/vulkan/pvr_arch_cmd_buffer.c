@@ -707,6 +707,12 @@ static VkResult pvr_setup_texture_state_words(
                              plane->layer_size * view_index);
    }
 
+   if (image_view->vk.view_type == VK_IMAGE_VIEW_TYPE_2D &&
+       image->vk.image_type == VK_IMAGE_TYPE_3D) {
+      descriptor->image.meta[PCO_IMAGE_META_Z_SLICE] =
+         fui(image_view->vk.base_array_layer);
+   }
+
    pvr_csb_pack (&descriptor->sampler.words[0],
                  TEXSTATE_SAMPLER_WORD0,
                  sampler) {
@@ -1469,6 +1475,7 @@ pvr_sub_cmd_gfx_align_ds_subtiles(struct pvr_cmd_buffer *const cmd_buffer,
     */
    ds->has_alignment_transfers = true;
    ds->addr = buffer->dev_addr;
+   ds->base_array_layer = 0;
    ds->physical_extent = rounded_size;
 
    gfx_sub_cmd->wait_on_previous_transfer = true;
@@ -1796,6 +1803,7 @@ static VkResult pvr_sub_cmd_gfx_job_init(const struct pvr_device_info *dev_info,
             .height = u_minify(ds_plane->physical_extent.height,
                                ds_iview->vk.base_mip_level),
          };
+         job->ds.base_array_layer = ds_iview->vk.base_array_layer;
          job->ds.layer_size = ds_plane->layer_size;
 
          job->ds_clear_value = default_ds_clear_value;

@@ -338,6 +338,10 @@
    DRI_CONF_OPT_B(vk_lower_terminate_to_discard, def, \
                   "Lower terminate to discard (which is implicitly demote)")
 
+#define DRI_CONF_ZERO_INVALIDATED_BUFFERS(def) \
+   DRI_CONF_OPT_B(zero_invalidated_buffers, def, \
+                  "Zero memory returned by glMapBufferRange with GL_MAP_INVALIDATE_*_BIT, workaround for games that rely on the undefined contents being zero")
+
 #define DRI_CONF_LIMIT_TRIG_INPUT_RANGE(def) \
    DRI_CONF_OPT_B(limit_trig_input_range, def, \
                   "Limit trig input range to [-2p : 2p] to improve sin/cos calculation precision on Intel")
@@ -700,6 +704,10 @@
    DRI_CONF_OPT_B(tu_restrict_subgroup_size_64, def, \
                   "Restrict subgroup size to 64 (instead of a max of 128) to work around games assuming desktop GPU 32/64 sizes")
 
+#define DRI_CONF_TU_ALLOW_CONCURRENT_BINNING(def) \
+   DRI_CONF_OPT_B(tu_allow_concurrent_binning, def, \
+                  "Allow concurrent binning on A7XX+, the CB is disabled by default because it regresses performance on desktop games")
+
 /**
  * \brief Honeykrisp specific configuration options
  */
@@ -828,6 +836,10 @@
    DRI_CONF_OPT_B(radv_no_implicit_varying_subgroup_size, def, \
                   "Do not assume VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE for SPIR-V 1.6.")
 
+#define DRI_CONF_RADV_FORCE_NAN_PRESERVE_MIN_MAX(def) \
+   DRI_CONF_OPT_B(radv_force_nan_preserve_min_max, def, \
+                  "Treat FMax/FMin/FClamp like NMax/NMin/NClamp.")
+
 #define DRI_CONF_RADV_PREFER_2D_SWIZZLE_FOR_3D_STORAGE(def) \
    DRI_CONF_OPT_B(radv_prefer_2d_swizzle_for_3d_storage, def, \
                   "Prefer 2D swizzle mode for 3D storage images.")
@@ -885,6 +897,10 @@
 #define DRI_CONF_RADV_FORCE_64_BYTE_SAMPLED_IMAGE(def) \
    DRI_CONF_OPT_B(radv_force_64_byte_sampled_image, def, \
                   "Force sampled images size to 64 bytes.")
+
+#define DRI_CONF_RADV_DEVICE_COHERENT_MEMORY(def) \
+   DRI_CONF_OPT_B(radv_device_coherent_memory, def, \
+                  "Expose VK_AMD_device_coherent_memory on GFX12 (RDNA4).")
 
 /**
  * \brief ANV specific configuration options
@@ -999,6 +1015,10 @@
 #define DRI_CONF_ANV_BRW_DISABLE_SUBGROUP_SIZE_CONTROL(def) \
    DRI_CONF_OPT_B(anv_brw_disable_subgroup_size_control, def, \
                   "Disable EXT_subgroup_size_control support when using brw compiler.")
+
+#define DRI_CONF_ANV_XE2_R11G11B10_ATOMIC_SWAP_WA(def) \
+   DRI_CONF_OPT_B(anv_xe2_r11g11b10_atomic_swap_wa, def, \
+                  "Enable workaround for apps using atomic swaps on R11G11B10 images")
 
 /**
  * \brief HASVK specific configuration options

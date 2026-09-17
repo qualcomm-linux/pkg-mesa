@@ -137,14 +137,31 @@ impl ProgramBuild {
                     continue;
                 }
 
-                let build_result =
-                    convert_spirv_to_nir(build, kernel_name, &args, &self.spec_constants, dev);
+                let build_result = match convert_spirv_to_nir(
+                    build,
+                    kernel_name,
+                    &args,
+                    &self.spec_constants,
+                    dev,
+                ) {
+                    Ok(build_result) => build_result,
+                    Err(err) => {
+                        build.status = CL_BUILD_ERROR;
+                        build.log = format!("Internal compilation error: {err}");
+                        return;
+                    }
+                };
                 kernel_info_set.insert(build_result.kernel_info);
 
                 self.builds_by_device.get_mut(dev).unwrap().kernels.insert(
                     kernel_name.clone(),
                     Arc::new(build_result.nir_kernel_builds),
                 );
+            }
+
+            // If all devices failed to rebuilt their kernels we simply return here.
+            if kernel_info_set.is_empty() {
+                return;
             }
 
             // we want the same (internal) args for every compiled kernel, for now
@@ -195,12 +212,14 @@ impl DeviceProgramBuild {
         cache: Option<&DiskCacheBorrowed>,
         name: &str,
         spec_constants: &HashMap<u32, nir_const_value>,
+        libclc: &NirShader,
     ) -> Option<cache_key> {
         if let Some(cache) = cache {
             assert_eq!(self.status, CL_BUILD_SUCCESS as cl_build_status);
 
             let spirv = self.spirv.as_ref().unwrap();
             let mut bin = spirv.to_bin().to_vec();
+            bin.extend_from_slice(libclc.source_hash());
             bin.extend_from_slice(name.as_bytes());
 
             for (k, v) in spec_constants {
@@ -226,7 +245,7 @@ impl DeviceProgramBuild {
         kernel: &str,
         device: &Device,
         spec_constants: &HashMap<u32, nir_const_value>,
-    ) -> NirShader {
+    ) -> Result<NirShader, &'static str> {
         assert_eq!(self.status, CL_BUILD_SUCCESS as cl_build_status);
 
         let mut spec_constants: Vec<_> = spec_constants
@@ -239,17 +258,22 @@ impl DeviceProgramBuild {
             .collect();
 
         let mut log = Platform::dbg().program.then(Vec::new);
-        let nir = self.spirv.as_ref().unwrap().to_nir(
-            kernel,
-            device
-                .screen
-                .nir_shader_compiler_options(mesa_shader_stage::MESA_SHADER_COMPUTE),
-            &device.spirv_caps,
-            &device.lib_clc,
-            &mut spec_constants,
-            device.address_bits(),
-            log.as_mut(),
-        );
+        let nir = self
+            .spirv
+            .as_ref()
+            .unwrap()
+            .to_nir(
+                kernel,
+                device
+                    .screen
+                    .nir_shader_compiler_options(mesa_shader_stage::MESA_SHADER_COMPUTE),
+                &device.spirv_caps,
+                &device.lib_clc,
+                &mut spec_constants,
+                device.address_bits(),
+                log.as_mut(),
+            )
+            .ok_or("spirv_to_nir failed");
 
         if let Some(log) = log {
             for line in log {
@@ -257,7 +281,7 @@ impl DeviceProgramBuild {
             }
         };
 
-        nir.unwrap()
+        nir
     }
 
     fn is_success(&self) -> bool {
@@ -584,7 +608,7 @@ impl Program {
 
         // If the caller did not provide a callback, block until build finishes.
         if callback.is_none() {
-            self.context
+            Platform::get()
                 .worker_queue
                 .add_job_sync(create_build_closure(
                     Arc::clone(&self),
@@ -602,7 +626,7 @@ impl Program {
                 return Err(CL_BUILD_PROGRAM_FAILURE);
             }
         } else {
-            self.context.worker_queue.add_job(create_build_closure(
+            Platform::get().worker_queue.add_job(create_build_closure(
                 Arc::clone(&self),
                 devices,
                 options,
@@ -712,7 +736,7 @@ impl Program {
         // If the caller did not provide a callback, block until compile
         // finishes.
         if callback.is_none() {
-            self.context
+            Platform::get()
                 .worker_queue
                 .add_job_sync(create_compile_closure(
                     Arc::clone(&self),
@@ -731,7 +755,7 @@ impl Program {
                 return Err(CL_COMPILE_PROGRAM_FAILURE);
             }
         } else {
-            self.context.worker_queue.add_job(create_compile_closure(
+            Platform::get().worker_queue.add_job(create_compile_closure(
                 Arc::clone(&self),
                 devices,
                 options,
@@ -783,8 +807,7 @@ impl Program {
         // If the caller did not provide a callback, block until compile
         // finishes.
         let status = if callback.is_none() {
-            program
-                .context
+            Platform::get()
                 .worker_queue
                 .add_job_sync(create_link_closure(
                     Arc::clone(&program),
@@ -803,7 +826,7 @@ impl Program {
                 CL_LINK_PROGRAM_FAILURE
             }
         } else {
-            program.context.worker_queue.add_job(create_link_closure(
+            Platform::get().worker_queue.add_job(create_link_closure(
                 Arc::clone(&program),
                 devices,
                 input_programs,

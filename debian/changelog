@@ -1,3 +1,31 @@
+mesa (26.1.6-1) unstable; urgency=medium
+
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 06 Aug 2026 10:19:20 +0300
+
+mesa (26.1.5-1) unstable; urgency=medium
+
+  [ Dylan Aïssi ]
+  * Bump directx-headers-dev to the minimum 1.619.1
+
+  [ Simon McVittie ]
+  * d/control.in: Reinstate mesa-va-drivers, mesa-vdpau-drivers as transitional
+    (Closes: #1127367, #1125977, #1125779)
+
+  [ Timo Aaltonen ]
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 16 Jul 2026 12:17:26 +0300
+
+mesa (26.1.4-1) unstable; urgency=medium
+
+  * New upstream release.
+  * rules: Enable freedreno on x86 too, for FEX.
+  * control: Bump libdrm-dev build-dep.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 02 Jul 2026 10:20:03 +0300
+
 mesa (26.1.2-1~bpo13+1) trixie-backports; urgency=medium
 
   [ Dylan Aïssi ]
