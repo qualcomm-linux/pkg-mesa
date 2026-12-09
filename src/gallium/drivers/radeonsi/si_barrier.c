@@ -6,6 +6,7 @@
 
 #include "si_build_pm4.h"
 #include "si_query.h"
+#include "gfx/si_gfx.h"
 
 static struct si_resource *si_get_wait_mem_scratch_bo(struct si_context *ctx,
                                                       struct radeon_cmdbuf *cs, bool is_secure)
@@ -82,7 +83,7 @@ static unsigned get_reduced_barrier_flags(struct si_context *ctx)
    if (flags & (SI_BARRIER_SYNC_AND_INV_CB | SI_BARRIER_SYNC_AND_INV_DB | SI_BARRIER_SYNC_PS)) {
       ctx->last_ps_sync_num_draw_calls = ctx->num_draw_calls;
       ctx->last_vs_sync_num_draw_calls = ctx->num_draw_calls;
-   } else if (SI_BARRIER_SYNC_VS) {
+   } else if (flags & SI_BARRIER_SYNC_VS) {
       ctx->last_vs_sync_num_draw_calls = ctx->num_draw_calls;
    }
 
@@ -296,7 +297,7 @@ static void gfx10_emit_barrier(struct si_context *ctx, struct radeon_cmdbuf *cs)
    /* Ignore fields that only modify the behavior of other fields. */
    if (gcr_cntl & C_587_GL2_RANGE & C_587_SEQ & (ctx->gfx_level >= GFX12 ? ~0 : C_587_GL1_RANGE)) {
       si_cp_acquire_mem(ctx, cs, gcr_cntl,
-                        flags & SI_BARRIER_PFP_SYNC_ME ? V_581B_CP_PFP : V_581B_CP_ME);
+                        flags & SI_BARRIER_PFP_SYNC_ME ? V_581A_PREFETCH_PARSER : V_581A_MICRO_ENGINE);
    } else if (flags & SI_BARRIER_PFP_SYNC_ME) {
       si_cp_pfp_sync_me(cs);
    }
@@ -446,7 +447,7 @@ static void gfx6_emit_barrier(struct si_context *sctx, struct radeon_cmdbuf *cs)
       si_cp_wait_mem(sctx, cs, va, sctx->wait_mem_number, 0xffffffff, WAIT_REG_MEM_EQUAL);
 
       if (unlikely(sctx->sqtt_enabled)) {
-         si_sqtt_describe_barrier_end(sctx, cs, sctx->barrier_flags);
+         si_sqtt_describe_barrier_end(sctx, cs, flags);
       }
    }
 
@@ -457,7 +458,7 @@ static void gfx6_emit_barrier(struct si_context *sctx, struct radeon_cmdbuf *cs)
     *
     * GFX6-GFX7 don't support L2 write-back.
     */
-   unsigned engine = flags & SI_BARRIER_PFP_SYNC_ME ? V_581B_CP_PFP : V_581B_CP_ME;
+   unsigned engine = flags & SI_BARRIER_PFP_SYNC_ME ? V_581A_PREFETCH_PARSER : V_581A_MICRO_ENGINE;
 
    if (flags & SI_BARRIER_INV_L2 || (sctx->gfx_level <= GFX7 && flags & SI_BARRIER_WB_L2)) {
       /* Invalidate L1 & L2. WB must be set on GFX8+ when TC_ACTION is set. */
@@ -485,7 +486,7 @@ static void gfx6_emit_barrier(struct si_context *sctx, struct radeon_cmdbuf *cs)
                            S_0301F0_TC_NC_ACTION_ENA(1),
                            /* If this is not the last ACQUIRE_MEM, flush in ME.
                             * We only want to synchronize with PFP in the last ACQUIRE_MEM. */
-                           last_acquire_mem ? engine : V_581B_CP_ME);
+                           last_acquire_mem ? engine : V_581A_MICRO_ENGINE);
 
          if (last_acquire_mem)
             flags &= ~SI_BARRIER_PFP_SYNC_ME;
@@ -535,11 +536,11 @@ void si_barrier_before_internal_op(struct si_context *sctx, unsigned flags,
    }
 
    /* Don't sync if buffers are idle. */
-   const unsigned ps_mask = SI_BIND_CONSTANT_BUFFER(MESA_SHADER_FRAGMENT) |
+   const uint64_t ps_mask = SI_BIND_CONSTANT_BUFFER(MESA_SHADER_FRAGMENT) |
                             SI_BIND_SHADER_BUFFER(MESA_SHADER_FRAGMENT) |
                             SI_BIND_IMAGE_BUFFER(MESA_SHADER_FRAGMENT) |
                             SI_BIND_SAMPLER_BUFFER(MESA_SHADER_FRAGMENT);
-   const unsigned cs_mask = SI_BIND_CONSTANT_BUFFER(MESA_SHADER_COMPUTE) |
+   const uint64_t cs_mask = SI_BIND_CONSTANT_BUFFER(MESA_SHADER_COMPUTE) |
                             SI_BIND_SHADER_BUFFER(MESA_SHADER_COMPUTE) |
                             SI_BIND_IMAGE_BUFFER(MESA_SHADER_COMPUTE) |
                             SI_BIND_SAMPLER_BUFFER(MESA_SHADER_COMPUTE);
@@ -805,14 +806,15 @@ void si_fb_barrier_after_rendering(struct si_context *sctx, unsigned flags)
    if (flags & SI_FB_BARRIER_SYNC_DB && sctx->framebuffer.state.zsbuf.texture) {
       /* DB caches are flushed on demand (using si_decompress_textures) except the cases below. */
       if (sctx->gfx_level >= GFX12) {
-         si_make_DB_shader_coherent(sctx, sctx->framebuffer.nr_samples, true, false);
+         si_make_DB_shader_coherent(sctx, sctx->framebuffer.nr_samples, true, false, false);
       } else if (sctx->generate_mipmap_for_depth) {
          /* u_blitter doesn't invoke depth decompression when it does multiple blits in a row,
           * but the only case when it matters for DB is when doing generate_mipmap, which writes Z,
           * which is always uncompressed. So here we flush DB manually between individual
           * generate_mipmap blits.
           */
-         si_make_DB_shader_coherent(sctx, 1, false, sctx->framebuffer.DB_has_shader_readable_metadata);
+         si_make_DB_shader_coherent(sctx, 1, false, sctx->framebuffer.DB_has_shader_readable_metadata,
+                                    sctx->framebuffer.DB_meta_pipe_misaligned);
       } else if (sctx->screen->info.family == CHIP_NAVI33) {
          struct si_texture *old_ztex = (struct si_texture *)sctx->framebuffer.state.zsbuf.texture;
 
@@ -852,7 +854,8 @@ void si_barrier_before_image_fast_clear(struct si_context *sctx, unsigned types)
 
    if (types & SI_CLEAR_TYPE_HTILE) {
       si_make_DB_shader_coherent(sctx, sctx->framebuffer.nr_samples, sctx->framebuffer.has_stencil,
-                                 sctx->framebuffer.DB_has_shader_readable_metadata);
+                                 sctx->framebuffer.DB_has_shader_readable_metadata,
+                                 sctx->framebuffer.DB_meta_pipe_misaligned);
    }
 
    /* GFX6-8: CB and DB don't use L2. */
@@ -862,10 +865,19 @@ void si_barrier_before_image_fast_clear(struct si_context *sctx, unsigned types)
    si_set_barrier_flags(sctx, new_barriers);
 }
 
-void si_barrier_after_image_fast_clear(struct si_context *sctx)
+void si_barrier_after_image_fast_clear(struct si_context *sctx, unsigned types)
 {
    /* Wait for idle. */
    unsigned new_barriers = SI_BARRIER_SYNC_CS;
+
+   /* If the render backends and the L2 cache channels are non-coherent, CB and DCC image
+    * stores don't see the CMASK/DCC that the clear's compute shader wrote until L2 is
+    * written back. si_barrier_before_image_fast_clear already invalidated L2.
+    */
+   if (types & (SI_CLEAR_TYPE_CMASK | SI_CLEAR_TYPE_DCC) &&
+       sctx->gfx_level >= GFX10 && sctx->gfx_level < GFX12 &&
+       sctx->screen->info.tcc_rb_non_coherent)
+      new_barriers |= SI_BARRIER_WB_L2;
 
    /* GFX6-8: CB and DB don't use L2. */
    if (sctx->gfx_level <= GFX8)

@@ -33,7 +33,7 @@
  *   Kristian Høgsberg (krh@redhat.com)
  */
 
-#if defined(GLX_DIRECT_RENDERING) && (!defined(GLX_USE_APPLEGL) || defined(GLX_USE_APPLE))
+#if defined(GLX_DIRECT_RENDERING)
 
 #include <unistd.h>
 #include <dlfcn.h>
@@ -231,16 +231,6 @@ driConvertConfigs(struct glx_config *configs, const struct dri_config **driConfi
    return head.next;
 }
 
-void
-driDestroyConfigs(const struct dri_config **configs)
-{
-   int i;
-
-   for (i = 0; configs[i]; i++)
-      free((struct dri_config *) configs[i]);
-   free(configs);
-}
-
 static struct glx_config *
 driInferDrawableConfig(struct glx_screen *psc, GLXDrawable draw)
 {
@@ -255,7 +245,7 @@ driInferDrawableConfig(struct glx_screen *psc, GLXDrawable draw)
     * this usually works except for bare Windows that haven't been made
     * current yet.
     */
-   if (__glXGetDrawableAttribute(psc->dpy, draw, GLX_FBCONFIG_ID, &fbconfig)) {
+   if (__glXQueryDrawable(psc->dpy, draw, GLX_FBCONFIG_ID, &fbconfig)) {
       return glx_config_find_fbconfig(psc->configs, fbconfig);
    }
 
@@ -331,7 +321,7 @@ driFetchDrawable(struct glx_context *gc, GLXDrawable glxDrawable)
     */
 
    /* Infer the GLX drawable type. */
-   if (__glXGetDrawableAttribute(dpy, glxDrawable, GLX_DRAWABLE_TYPE, &type)) {
+   if (__glXQueryDrawable(dpy, glxDrawable, GLX_DRAWABLE_TYPE, &type)) {
       /* Xserver may support query with raw X11 window. */
       if (type == GLX_PIXMAP_BIT) {
          ErrorMessageF("GLXPixmap drawable type is not supported\n");
@@ -389,7 +379,7 @@ checkServerGLXDrawableAlive(const struct glx_display *priv)
       unsigned int dummy;
 
       /* Fail to query, so the window has been closed. Release the GLXDrawable. */
-      if (!__glXGetDrawableAttribute(priv->dpy, drawable, GLX_WIDTH, &dummy)) {
+      if (!__glXQueryDrawable(priv->dpy, drawable, GLX_WIDTH, &dummy)) {
          pdraw->destroyDrawable(pdraw);
          __glxHashDelete(priv->drawHash, drawable);
          _mesa_set_remove(priv->zombieGLXDrawable, entry);
@@ -925,7 +915,7 @@ dri_bind_tex_image(__GLXDRIdrawable *base, int buffer, const int *attrib_list)
 {
    struct glx_context *gc = __glXGetCurrentContext();
 
-   if (!base)
+   if (!base || !gc || !base->textureTarget)
       return;
 
    if (base->psc->display->driver == GLX_DRIVER_DRI3) {

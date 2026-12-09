@@ -206,6 +206,14 @@ uint32_t pack_float24(float f)
     }
     /* Handle exponent, bias of 63 */
     exponent += 62;
+    /* FP24 has no subnormals. Flush values below 2^-62 to zero instead
+     * of letting the exponent underflow into the sign and exponent bits.
+     */
+    if (exponent <= 0)
+        return 0;
+    /* Clamp overflowing values to the largest finite FP24 value. */
+    if (exponent >= 127)
+        return float24 | 0x7effff;
     float24 |= (exponent << 16);
     /* Kill 7 LSB of mantissa */
     float24 |= (u.u & 0x7FFFFF) >> 7;
@@ -705,12 +713,18 @@ void r300_emit_query_start(struct r300_context *r300, unsigned size, void*state)
     }
 
     if (use_dummy_z) {
+        unsigned depthpitch = 4 | R300_DEPTHMICROTILE_TILED_SQUARE;
+
+#if UTIL_ARCH_BIG_ENDIAN
+        depthpitch |= R300_DEPTHENDIAN(R300_SURF_DWORD_SWAP);
+#endif
+
         OUT_CS_REG(R300_ZB_FORMAT, R300_DEPTHFORMAT_16BIT_INT_Z);
 
         OUT_CS_REG(R300_ZB_DEPTHOFFSET, 0);
         OUT_CS_RELOC(surf);
 
-        OUT_CS_REG(R300_ZB_DEPTHPITCH, 4 | R300_DEPTHMICROTILE_TILED_SQUARE);
+        OUT_CS_REG(R300_ZB_DEPTHPITCH, depthpitch);
         OUT_CS_RELOC(surf);
     }
 
@@ -1536,6 +1550,8 @@ unsigned r300_get_num_cs_end_dwords(struct r300_context *r300)
     dwords += r300->hyperz_state.size + 2; /* emit_hyperz_end + zcache flush */
     if (r300->screen->caps.is_r500)
         dwords += 2; /* emit_index_bias */
+    if (!r300->screen->caps.has_tcl && r300->screen->caps.has_hardware_tcl)
+        dwords += 2; /* VAP status reset for other GL users/DDX */
     dwords += 3; /* MSPOS */
 
     return dwords;

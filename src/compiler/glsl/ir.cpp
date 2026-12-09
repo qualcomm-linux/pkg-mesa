@@ -236,6 +236,8 @@ ir_expression::ir_expression(int op, ir_rvalue *op0)
    case ir_unop_round_even:
    case ir_unop_sin:
    case ir_unop_cos:
+   case ir_unop_asin:
+   case ir_unop_acos:
    case ir_unop_dFdx:
    case ir_unop_dFdx_coarse:
    case ir_unop_dFdx_fine:
@@ -2021,6 +2023,7 @@ ir_variable::ir_variable(const struct glsl_type *type, const char *name,
    this->data.xfb_stride = -1;
    this->data.implicit_conversion_prohibited = false;
    this->data.per_primitive = false;
+   this->data.pixel_local_storage = GLSL_PIXEL_LOCAL_STORAGE_NONE;
 
    this->interface_type = NULL;
 

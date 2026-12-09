@@ -23,6 +23,34 @@
 #define CMAC_SIZE AES_BLOCK_SIZE
 #define MAX_SUBSAMPLES 288 /* Maximum subsamples in a sample */
 
+#define RDECODE_VCN1_GPCOM_VCPU_CMD   0x2070c
+#define RDECODE_VCN1_GPCOM_VCPU_DATA0 0x20710
+#define RDECODE_VCN1_GPCOM_VCPU_DATA1 0x20714
+#define RDECODE_VCN1_ENGINE_CNTL      0x20718
+
+#define RDECODE_VCN2_GPCOM_VCPU_CMD       (0x503 << 2)
+#define RDECODE_VCN2_GPCOM_VCPU_DATA0     (0x504 << 2)
+#define RDECODE_VCN2_GPCOM_VCPU_DATA1     (0x505 << 2)
+#define RDECODE_VCN2_GPCOM_VCPU_DATA2     (0x54C << 2)
+#define RDECODE_VCN2_ENGINE_CNTL          (0x506 << 2)
+
+#define RDECODE_VCN2_5_GPCOM_VCPU_CMD       0x3c
+#define RDECODE_VCN2_5_GPCOM_VCPU_DATA0     0x40
+#define RDECODE_VCN2_5_GPCOM_VCPU_DATA1     0x44
+#define RDECODE_VCN2_5_GPCOM_VCPU_DATA2     0x1A0
+#define RDECODE_VCN2_5_ENGINE_CNTL          0x9b4
+
+#define RDECODE_DITHERING_DISABLED          0x0
+#define RDECODE_DITHERING_TRUNCATE          0x1
+#define RDECODE_DITHERING_ROUND_A           0x2
+#define RDECODE_DITHERING_ROUND_B           0x3
+#define RDECODE_DITHERING_FIXED             0x4
+#define RDECODE_DITHERING_RANDOM            0x5
+
+#define RDECODE_SESSION_CONTEXT_SIZE (128 * 1024)
+#define RDECODE_MAX_SUBSAMPLE_SIZE   (2048 * 2 * 4)
+#define RDECODE_IT_SCALING_TABLE_SIZE       992
+
 typedef struct PACKED _secure_buffer_header
 {
    uint8_t cookie[8];     /* 8-byte cookie with value 'wvcencsb' */
@@ -119,12 +147,7 @@ struct ac_vcn_decoder {
    uint32_t feedback_offset;
    uint32_t subsample_offset;
 
-   struct {
-      uint32_t data0;
-      uint32_t data1;
-      uint32_t cmd;
-      uint32_t cntl;
-   } reg;
+   struct ac_vcn_dec_reg reg;
    uint32_t addr_mode;
 };
 
@@ -564,6 +587,9 @@ radv_vcn_av1_film_grain_init_scaling(uint8_t scaling_points[][2], uint8_t num, s
       delta_y = scaling_points[i + 1][1] - scaling_points[i][1];
       delta_x = scaling_points[i + 1][0] - scaling_points[i][0];
 
+      if (delta_x == 0)
+         continue;
+
       delta = delta_y * (int64_t)((65536 + (delta_x >> 1)) / delta_x);
 
       for (x = 0; x < delta_x; x++)
@@ -935,29 +961,6 @@ stream_type(enum ac_video_codec codec)
 }
 
 static void
-sq_header(struct ac_cmdbuf *cs, struct rvcn_sq_var *sq)
-{
-   ac_cmdbuf_begin(cs);
-   ac_cmdbuf_emit(RADEON_VCN_ENGINE_INFO_SIZE);
-   ac_cmdbuf_emit(RADEON_VCN_ENGINE_INFO);
-   ac_cmdbuf_emit(RADEON_VCN_ENGINE_TYPE_DECODE);
-   ac_cmdbuf_emit(0);
-   ac_cmdbuf_end();
-
-   sq->engine_ib_size_of_packages = &cs->buf[cs->cdw - 1];
-}
-
-static void
-sq_tail(struct ac_cmdbuf *cs, struct rvcn_sq_var *sq)
-{
-   uint32_t *end = &cs->buf[cs->cdw];
-   uint32_t size_in_dw = end - sq->engine_ib_size_of_packages + 3;
-
-   assert(cs->cdw <= cs->max_dw);
-   *sq->engine_ib_size_of_packages = size_in_dw * sizeof(uint32_t);
-}
-
-static void
 send_cmd(struct cmd_buffer *cmd_buf, uint32_t cmd, uint64_t va)
 {
    if (cmd_buf->dec->base.ip_type == AMD_IP_VCN_DEC) {
@@ -1091,7 +1094,7 @@ vcn_build_create_cmd(struct ac_video_dec *decoder, struct ac_video_dec_create_cm
    };
 
    if (decoder->ip_type == AMD_IP_VCN_UNIFIED) {
-      sq_header(&cmd_buf.cs, &cmd_buf.sq);
+      ac_vcn_sq_header(&cmd_buf.cs, &cmd_buf.sq, RADEON_VCN_ENGINE_TYPE_DECODE);
       cmd_buf.decode_buffer = add_ib_decode_buffer(&cmd_buf.cs);
    }
 
@@ -1100,7 +1103,7 @@ vcn_build_create_cmd(struct ac_video_dec *decoder, struct ac_video_dec_create_cm
 
    if (decoder->ip_type == AMD_IP_VCN_UNIFIED) {
       cmd_buf.decode_buffer->valid_buf_flag = cmd_buf.decode_buffer_flags;
-      sq_tail(&cmd_buf.cs, &cmd_buf.sq);
+      ac_vcn_sq_tail(&cmd_buf.cs, &cmd_buf.sq);
    }
 
    cmd->out.cmd_dw = cmd_buf.cs.cdw;
@@ -1267,8 +1270,13 @@ build_hevc_msg(struct cmd_buffer *cmd_buf, struct ac_video_dec_decode_cmd *cmd, 
    msg.isNonRef = hevc->pic_flags.is_ref_pic_flag ? 0 : 1;
 
    if (hevc->bit_depth_luma_minus8 || hevc->bit_depth_chroma_minus8) {
-      msg.p010_mode = 1;
-      msg.msb_mode = 1;
+      if (cmd->decode_surface.format == PIPE_FORMAT_NV12) {
+         msg.luma_10to8 = RDECODE_DITHERING_RANDOM;
+         msg.chroma_10to8 = RDECODE_DITHERING_RANDOM;
+      } else {
+         msg.p010_mode = 1;
+         msg.msb_mode = 1;
+      }
    }
 
    for (uint32_t i = 0; i < H265_TILE_COLS_LIST_SIZE; i++)
@@ -1380,8 +1388,13 @@ build_vp9_msg(struct cmd_buffer *cmd_buf, struct ac_video_dec_decode_cmd *cmd, r
    msg.compressed_header_size = vp9->compressed_header_size;
 
    if (vp9->bit_depth_luma_minus8 || vp9->bit_depth_chroma_minus8) {
-      msg.p010_mode = 1;
-      msg.msb_mode = 1;
+      if (cmd->decode_surface.format == PIPE_FORMAT_NV12) {
+         msg.luma_10to8 = RDECODE_DITHERING_RANDOM;
+         msg.chroma_10to8 = RDECODE_DITHERING_RANDOM;
+      } else {
+         msg.p010_mode = 1;
+         msg.msb_mode = 1;
+      }
    }
 
    const int32_t scale = 1 << (vp9->loop_filter.loop_filter_level >> 5);
@@ -1601,8 +1614,13 @@ build_av1_msg(struct cmd_buffer *cmd_buf, struct ac_video_dec_decode_cmd *cmd, r
    msg.bit_depth_chroma_minus8 = av1->bit_depth - 8;
 
    if (av1->bit_depth > 8) {
-      msg.p010_mode = 1;
-      msg.msb_mode = 1;
+      if (cmd->decode_surface.format == PIPE_FORMAT_NV12) {
+         msg.luma_10to8 = RDECODE_DITHERING_RANDOM;
+         msg.chroma_10to8 = RDECODE_DITHERING_RANDOM;
+      } else {
+         msg.p010_mode = 1;
+         msg.msb_mode = 1;
+      }
    }
 
    for (uint32_t i = 0; i < AV1_MAX_TILE_COLS + 1; i++)
@@ -1673,9 +1691,9 @@ build_av1_msg(struct cmd_buffer *cmd_buf, struct ac_video_dec_decode_cmd *cmd, r
       fg->grain_scale_shift = av1->film_grain.grain_scale_shift;
       fg->scaling_shift = av1->film_grain.grain_scaling_minus8 + 8;
       fg->chroma_scaling_from_luma = av1->film_grain.flags.chroma_scaling_from_luma;
-      fg->num_y_points = av1->film_grain.num_y_points;
-      fg->num_cb_points = av1->film_grain.num_cb_points;
-      fg->num_cr_points = av1->film_grain.num_cr_points;
+      fg->num_y_points = MIN2(AV1_MAX_NUM_Y_POINTS, av1->film_grain.num_y_points);
+      fg->num_cb_points = MIN2(AV1_MAX_NUM_CB_POINTS, av1->film_grain.num_cb_points);
+      fg->num_cr_points = MIN2(AV1_MAX_NUM_CR_POINTS, av1->film_grain.num_cr_points);
       fg->cb_mult = av1->film_grain.cb_mult;
       fg->cb_luma_mult = av1->film_grain.cb_luma_mult;
       fg->cb_offset = av1->film_grain.cb_offset;
@@ -1699,7 +1717,7 @@ build_av1_msg(struct cmd_buffer *cmd_buf, struct ac_video_dec_decode_cmd *cmd, r
          fg->scaling_points_cr[i][1] = av1->film_grain.point_cr_scaling[i];
       }
 
-      fg->ar_coeff_lag = av1->film_grain.ar_coeff_lag;
+      fg->ar_coeff_lag = MIN2(3, av1->film_grain.ar_coeff_lag);
       fg->ar_coeff_shift = av1->film_grain.ar_coeff_shift_minus6 + 6;
 
       for (uint32_t i = 0; i < AV1_MAX_NUM_POS_LUMA; i++)
@@ -1956,7 +1974,7 @@ vcn_build_decode_cmd(struct ac_video_dec *decoder, struct ac_video_dec_decode_cm
    };
 
    if (decoder->ip_type == AMD_IP_VCN_UNIFIED) {
-      sq_header(&cmd_buf.cs, &cmd_buf.sq);
+      ac_vcn_sq_header(&cmd_buf.cs, &cmd_buf.sq, RADEON_VCN_ENGINE_TYPE_DECODE);
       cmd_buf.decode_buffer = add_ib_decode_buffer(&cmd_buf.cs);
    }
 
@@ -1967,13 +1985,13 @@ vcn_build_decode_cmd(struct ac_video_dec *decoder, struct ac_video_dec_decode_cm
       index_codec->message_id = RDECODE_MESSAGE_AVC;
       codec_size = build_avc_msg(&cmd_buf, cmd, codec);
       ref_id_list = cmd->codec_param.avc.ref_frame_id_list;
-      ref_id_size = cmd->codec_param.avc.curr_pic_ref_frame_num;
+      ref_id_size = MIN2(cmd->codec_param.avc.max_num_ref_frames, H264_MAX_NUM_REF_PICS);
       break;
    case AC_VIDEO_CODEC_HEVC:
       index_codec->message_id = RDECODE_MESSAGE_HEVC;
       codec_size = build_hevc_msg(&cmd_buf, cmd, codec);
       ref_id_list = cmd->codec_param.hevc.ref_pic_id_list;
-      ref_id_size = cmd->codec_param.hevc.sps_max_dec_pic_buffering_minus1 + 1;
+      ref_id_size = MIN2(cmd->codec_param.hevc.sps_max_dec_pic_buffering_minus1 + 1, H265_MAX_NUM_REF_PICS);
       break;
    case AC_VIDEO_CODEC_VP9:
       index_codec->message_id = RDECODE_MESSAGE_VP9;
@@ -2188,7 +2206,7 @@ vcn_build_decode_cmd(struct ac_video_dec *decoder, struct ac_video_dec_decode_cm
 
    if (decoder->ip_type == AMD_IP_VCN_UNIFIED) {
       cmd_buf.decode_buffer->valid_buf_flag = cmd_buf.decode_buffer_flags;
-      sq_tail(&cmd_buf.cs, &cmd_buf.sq);
+      ac_vcn_sq_tail(&cmd_buf.cs, &cmd_buf.sq);
    } else {
       ac_cmdbuf_begin(&cmd_buf.cs);
       ac_cmdbuf_emit(RDECODE_PKT0(dec->reg.cntl >> 2, 0));
@@ -2206,6 +2224,30 @@ vcn_dec_destroy(struct ac_video_dec *decoder)
    struct ac_vcn_decoder *dec = (struct ac_vcn_decoder *)decoder;
 
    FREE(dec);
+}
+
+void
+ac_vcn_dec_init_regs(struct ac_vcn_dec_reg *reg, enum vcn_version version)
+{
+   if (version >= VCN_2_5_0) {
+      reg->data0 = RDECODE_VCN2_5_GPCOM_VCPU_DATA0;
+      reg->data1 = RDECODE_VCN2_5_GPCOM_VCPU_DATA1;
+      reg->data2 = RDECODE_VCN2_5_GPCOM_VCPU_DATA2;
+      reg->cmd = RDECODE_VCN2_5_GPCOM_VCPU_CMD;
+      reg->cntl = RDECODE_VCN2_5_ENGINE_CNTL;
+   } else if (version >= VCN_2_0_0) {
+      reg->data0 = RDECODE_VCN2_GPCOM_VCPU_DATA0;
+      reg->data1 = RDECODE_VCN2_GPCOM_VCPU_DATA1;
+      reg->data2 = RDECODE_VCN2_GPCOM_VCPU_DATA2;
+      reg->cmd = RDECODE_VCN2_GPCOM_VCPU_CMD;
+      reg->cntl = RDECODE_VCN2_ENGINE_CNTL;
+   } else if (version >= VCN_1_0_0) {
+      reg->data0 = RDECODE_VCN1_GPCOM_VCPU_DATA0;
+      reg->data1 = RDECODE_VCN1_GPCOM_VCPU_DATA1;
+      reg->data2 = 0;
+      reg->cmd = RDECODE_VCN1_GPCOM_VCPU_CMD;
+      reg->cntl = RDECODE_VCN1_ENGINE_CNTL;
+   }
 }
 
 uint32_t
@@ -2300,20 +2342,10 @@ ac_vcn_create_video_decoder(const struct radeon_info *info, struct ac_video_dec_
    switch (dec->vcn_version) {
    case VCN_1_0_0:
    case VCN_1_0_1:
-      dec->reg.data0 = RDECODE_VCN1_GPCOM_VCPU_DATA0;
-      dec->reg.data1 = RDECODE_VCN1_GPCOM_VCPU_DATA1;
-      dec->reg.cmd = RDECODE_VCN1_GPCOM_VCPU_CMD;
-      dec->reg.cntl = RDECODE_VCN1_ENGINE_CNTL;
-      break;
    case VCN_2_0_0:
    case VCN_2_0_2:
    case VCN_2_0_3:
    case VCN_2_2_0:
-      dec->reg.data0 = RDECODE_VCN2_GPCOM_VCPU_DATA0;
-      dec->reg.data1 = RDECODE_VCN2_GPCOM_VCPU_DATA1;
-      dec->reg.cmd = RDECODE_VCN2_GPCOM_VCPU_CMD;
-      dec->reg.cntl = RDECODE_VCN2_ENGINE_CNTL;
-      break;
    case VCN_2_5_0:
    case VCN_2_6_0:
    case VCN_3_0_0:
@@ -2322,10 +2354,8 @@ ac_vcn_create_video_decoder(const struct radeon_info *info, struct ac_video_dec_
    case VCN_3_0_33:
    case VCN_3_1_1:
    case VCN_3_1_2:
-      dec->reg.data0 = RDECODE_VCN2_5_GPCOM_VCPU_DATA0;
-      dec->reg.data1 = RDECODE_VCN2_5_GPCOM_VCPU_DATA1;
-      dec->reg.cmd = RDECODE_VCN2_5_GPCOM_VCPU_CMD;
-      dec->reg.cntl = RDECODE_VCN2_5_ENGINE_CNTL;
+      dec->addr_mode = RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX10;
+      ac_vcn_dec_init_regs(&dec->reg, dec->vcn_version);
       break;
    case VCN_4_0_3:
       dec->addr_mode = RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX9;
@@ -2345,6 +2375,11 @@ ac_vcn_create_video_decoder(const struct radeon_info *info, struct ac_video_dec_
       break;
    case VCN_5_0_1:
       dec->addr_mode = RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX9;
+      dec->av1_version = RDECODE_AV1_VER_2;
+      break;
+   case VCN_5_0_2:
+   case VCN_5_3_0:
+      dec->addr_mode = RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX11;
       dec->av1_version = RDECODE_AV1_VER_2;
       break;
    default:

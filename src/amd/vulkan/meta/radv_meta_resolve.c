@@ -11,6 +11,7 @@
 #include "radv_entrypoints.h"
 #include "radv_formats.h"
 #include "radv_meta.h"
+#include "radv_tracepoints.h"
 #include "vk_format.h"
 
 enum radv_resolve_method {
@@ -59,7 +60,7 @@ radv_decompress_resolve_src(struct radv_cmd_buffer *cmd_buffer, struct radv_imag
          },
    };
 
-   if (src_image->vk.create_flags & VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT) {
+   if (src_image->vk.create_flags & VK_IMAGE_CREATE_2_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT) {
       /* If the depth/stencil image uses different sample
        * locations, we need them during HTILE decompressions.
        */
@@ -91,9 +92,18 @@ radv_decompress_resolve_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRe
       const struct radv_image_view *d_iview = radv_image_view_from_handle(depth_att->imageView);
       const struct radv_image_view *s_iview = radv_image_view_from_handle(stencil_att->imageView);
       const struct radv_image_view *src_iview = d_iview ? d_iview : s_iview;
+      VkImageAspectFlags ds_att_aspects;
+
+      if (d_iview && s_iview) {
+         ds_att_aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      } else if (d_iview) {
+         ds_att_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+      } else {
+         ds_att_aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
 
       const VkImageSubresourceLayers subresource = {
-         .aspectMask = src_iview->vk.aspects,
+         .aspectMask = ds_att_aspects,
          .mipLevel = src_iview->vk.base_mip_level,
          .baseArrayLayer = src_iview->vk.base_array_layer,
          .layerCount = layer_count,
@@ -257,6 +267,7 @@ radv_cmd_buffer_resolve_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRe
       return;
 
    radv_describe_begin_render_pass_resolve(cmd_buffer);
+   radv_utrace_begin_resolve_rendering(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
 
@@ -278,6 +289,7 @@ radv_cmd_buffer_resolve_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRe
       const VkRenderingAttachmentInfo *stencil_att = pRenderingInfo->pStencilAttachment;
       struct radv_image_view *d_iview = NULL, *s_iview = NULL;
       struct radv_image_view *d_res_iview = NULL, *s_res_iview = NULL;
+      VkImageAspectFlags ds_att_aspects;
 
       d_iview = radv_image_view_from_handle(depth_att->imageView);
       if (depth_att->resolveMode != VK_RESOLVE_MODE_NONE && depth_att->resolveImageView != VK_NULL_HANDLE)
@@ -286,6 +298,14 @@ radv_cmd_buffer_resolve_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRe
       s_iview = radv_image_view_from_handle(stencil_att->imageView);
       if (stencil_att->resolveMode != VK_RESOLVE_MODE_NONE && stencil_att->resolveImageView != VK_NULL_HANDLE)
          s_res_iview = radv_image_view_from_handle(stencil_att->resolveImageView);
+
+      if (d_iview && s_iview) {
+         ds_att_aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      } else if (d_iview) {
+         ds_att_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+      } else {
+         ds_att_aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
 
       struct radv_image_view *src_iview = d_iview ? d_iview : s_iview;
       struct radv_image_view *dst_iview = d_res_iview ? d_res_iview : s_res_iview;
@@ -302,14 +322,14 @@ radv_cmd_buffer_resolve_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRe
             },
          .srcSubresource =
             (VkImageSubresourceLayers){
-               .aspectMask = src_iview->vk.aspects,
+               .aspectMask = ds_att_aspects,
                .mipLevel = src_iview->vk.base_mip_level,
                .baseArrayLayer = src_iview->vk.base_array_layer,
                .layerCount = layer_count,
             },
          .dstSubresource =
             (VkImageSubresourceLayers){
-               .aspectMask = dst_iview->vk.aspects,
+               .aspectMask = ds_att_aspects,
                .mipLevel = dst_iview->vk.base_mip_level,
                .baseArrayLayer = dst_iview->vk.base_array_layer,
                .layerCount = layer_count,
@@ -439,6 +459,7 @@ radv_cmd_buffer_resolve_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRe
 
    radv_meta_end(cmd_buffer);
 
+   radv_utrace_end_resolve_rendering(cmd_buffer);
    radv_describe_end_render_pass_resolve(cmd_buffer);
 
    if (used_compute) {

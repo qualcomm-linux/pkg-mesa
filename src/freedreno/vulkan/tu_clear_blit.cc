@@ -28,10 +28,145 @@
 
 static const VkOffset2D blt_no_coord = { ~0, ~0 };
 
+/* The helpers below quantize floats to match shader export behavior and avoid
+ * rounding mismatches between hardware paths (R2D blit engine, 3D pipeline,
+ * etc.).
+ *
+ * Vulkan does not guarantee that values written through different commands
+ * will match. However, "Appendix I: Invariance" encourages implementations to
+ * return the same values for the same operations with the same inputs. We would
+ * otherwise violate that because GMEM and sysmem clears use different paths,
+ * and CmdClearAttachments can use either HW clears or 3D clears.
+ */
+
 static uint32_t
 tu_pack_float32_for_unorm(float val, int bits)
 {
-   return _mesa_lroundevenf(CLAMP(val, 0.0f, 1.0f) * (float) ((1 << bits) - 1));
+   val = CLAMP(val, 0.0f, 1.0f);
+
+   uint32_t m = BITFIELD_MASK(bits < 8 ? 8 : bits);
+
+   if (val >= 1.0f)
+      return BITFIELD_MASK(bits);
+
+   float scaled = nextafterf(val * (float) m, INFINITY) + 0.5f;
+   uint32_t result = MIN2((uint32_t) floorf(scaled), m);
+
+   if (bits < 8)
+      result >>= (8 - bits);
+   return result;
+}
+
+static float
+tu_quantize_float32_for_unorm(float val, int bits)
+{
+   return (float) tu_pack_float32_for_unorm(val, bits) / (float) ((1 << bits) - 1);
+}
+
+static int32_t
+tu_pack_float32_for_snorm(float val, int bits)
+{
+   val = CLAMP(val, -1.0f, 1.0f);
+
+   int32_t m = BITFIELD_MASK(bits - 1);
+   float scale = nextafterf((float) m, INFINITY);
+
+   if (val >= 0.0f) {
+      double scaled = (double) val * (double) scale + 0.5;
+      return MIN2((int32_t) floor(scaled), m);
+   } else {
+      double scaled = (double) val * (double) scale - 0.5;
+      return MAX2((int32_t) ceil(scaled), -m);
+   }
+}
+
+static float
+tu_quantize_float32_for_snorm(float val, int bits)
+{
+   return (float) tu_pack_float32_for_snorm(val, bits) / (float) BITFIELD_MASK(bits - 1);
+}
+
+static bool
+tu_pack_float32_for_color(enum pipe_format format, const float src[4], uint32_t clear_value[4])
+{
+   const struct util_format_description *desc = util_format_description(format);
+
+   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN || desc->block.bits > 64)
+      return false;
+
+   bool is_normalized = desc->is_unorm || desc->is_snorm;
+   bool is_float16 = util_format_is_float16(format);
+   unsigned bits = util_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_RGB, PIPE_SWIZZLE_X);
+
+   switch (bits) {
+   case 4:
+   case 8:
+      if (!is_normalized)
+         return false;
+      break;
+   case 16:
+      if (!is_normalized && !is_float16)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   uint64_t packed = 0;
+   for (unsigned i = 0; i < 4; i++) {
+      if (desc->swizzle[i] > PIPE_SWIZZLE_W)
+         continue;
+
+      const struct util_format_channel_description *ch = &desc->channel[i];
+      uint32_t packed_ch = 0;
+
+      if (is_normalized && ch->type == UTIL_FORMAT_TYPE_UNSIGNED) {
+         packed_ch = tu_pack_float32_for_unorm(src[i], ch->size);
+      } else if (is_normalized && ch->type == UTIL_FORMAT_TYPE_SIGNED) {
+         packed_ch = (uint32_t) tu_pack_float32_for_snorm(src[i], ch->size) & BITFIELD_MASK(ch->size);
+      } else if (is_float16) {
+         packed_ch = _mesa_float_to_float16_rtz(src[i]);
+      } else {
+         UNREACHABLE("unsupported format");
+      }
+      packed |= (uint64_t) packed_ch << ch->shift;
+   }
+
+   clear_value[0] = (uint32_t) packed;
+   clear_value[1] = (uint32_t) (packed >> 32);
+   clear_value[2] = 0;
+   clear_value[3] = 0;
+   return true;
+}
+
+static uint32_t
+tu_pack_float32_for_unorm_depth(float val, unsigned bits)
+{
+   val = CLAMP(val, 0.0f, 1.0f);
+
+   uint32_t m = BITFIELD_MASK(bits);
+
+   if (val >= 1.0f)
+      return m;
+
+   double bias = 1.0 / (double) (m + 1ull);
+   double scaled = (double) val * (double) m + 0.5 + bias;
+   return MIN2((uint32_t) floor(scaled), m);
+}
+
+static float
+tu_quantize_float32_for_unorm_depth(float val, int bits)
+{
+   return (float) tu_pack_float32_for_unorm_depth(val, bits) / (float) BITFIELD_MASK(bits);
+}
+
+static uint32_t
+tu_pack_float32_for_d32(float val)
+{
+   if (!(val > 0.0f) || val < 0x1p-126f)
+      return fui(0.0f);
+
+   return fui(val);
 }
 
 /* r2d_ = BLIT_OP_SCALE operations */
@@ -177,15 +312,17 @@ r2d_clear_value(struct tu_cmd_buffer *cmd,
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
    case PIPE_FORMAT_Z24X8_UNORM:
       /* cleared as r8g8b8a8_unorm using special format */
-      clear_value[0] = tu_pack_float32_for_unorm(val->depthStencil.depth, 24);
+      clear_value[0] = tu_pack_float32_for_unorm_depth(val->depthStencil.depth, 24);
       clear_value[1] = clear_value[0] >> 8;
       clear_value[2] = clear_value[0] >> 16;
       clear_value[3] = val->depthStencil.stencil;
       break;
    case PIPE_FORMAT_Z16_UNORM:
+      clear_value[0] = fui(tu_quantize_float32_for_unorm_depth(val->depthStencil.depth, 16));
+      break;
    case PIPE_FORMAT_Z32_FLOAT:
       /* R2D_FLOAT32 */
-      clear_value[0] = fui(val->depthStencil.depth);
+      clear_value[0] = tu_pack_float32_for_d32(val->depthStencil.depth);
       break;
    case PIPE_FORMAT_S8_UINT:
       clear_value[0] = val->depthStencil.stencil;
@@ -214,15 +351,24 @@ r2d_clear_value(struct tu_cmd_buffer *cmd,
                linear = util_format_linear_to_srgb_float(val->color.float32[i]);
 
             if (ch->type == UTIL_FORMAT_TYPE_SIGNED)
-               clear_value[i] = _mesa_lroundevenf(CLAMP(linear, -1.0f, 1.0f) * 127.0f);
+               clear_value[i] = tu_pack_float32_for_snorm(linear, 8);
             else
                clear_value[i] = tu_pack_float32_for_unorm(linear, 8);
          } else if (ifmt == R2D_FLOAT16) {
-            clear_value[i] = _mesa_float_to_half(val->color.float32[i]);
+            clear_value[i] = _mesa_float_to_float16_rtz(val->color.float32[i]);
          } else {
             assert(ifmt == R2D_FLOAT32 || ifmt == R2D_INT32 ||
                    ifmt == R2D_INT16 || ifmt == R2D_INT8);
-            clear_value[i] = val->color.uint32[i];
+            if (ifmt == R2D_FLOAT32 && ch->normalized) {
+               if (ch->type == UTIL_FORMAT_TYPE_UNSIGNED)
+                  clear_value[i] = fui(tu_quantize_float32_for_unorm(val->color.float32[i], ch->size));
+               else if (ch->type == UTIL_FORMAT_TYPE_SIGNED)
+                  clear_value[i] = fui(tu_quantize_float32_for_snorm(val->color.float32[i], ch->size));
+               else
+                  clear_value[i] = val->color.uint32[i];
+            } else {
+               clear_value[i] = val->color.uint32[i];
+            }
          }
       }
       break;
@@ -293,40 +439,6 @@ r2d_src(struct tu_cmd_buffer *cmd,
 
    tu_cs_emit_pkt4(cs, __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<CHIP>({}).reg, 3);
    tu_cs_image_flag_ref(cs, iview, layer);
-}
-
-template <chip CHIP>
-static void
-r2d_src_depth(struct tu_cmd_buffer *cmd,
-                struct tu_cs *cs,
-                const struct tu_image_view *iview,
-                uint32_t layer,
-                VkFilter filter)
-{
-   tu_cs_emit_pkt4(cs, TPL1_A2D_SRC_TEXTURE_INFO(CHIP).reg, 5);
-   tu_cs_emit(cs, tu_image_view_depth(iview, TPL1_A2D_SRC_TEXTURE_INFO));
-   tu_cs_emit(cs, iview->view.TPL1_A2D_SRC_TEXTURE_SIZE);
-   tu_cs_emit_qw(cs, iview->depth_base_addr + iview->depth_layer_size * layer);
-   /* TPL1_A2D_SRC_TEXTURE_PITCH has shifted pitch field */
-   tu_cs_emit(cs, TPL1_A2D_SRC_TEXTURE_PITCH(CHIP, .pitch = iview->depth_pitch).value);
-
-   tu_cs_emit_pkt4(cs, __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<CHIP>({}).reg, 3);
-   tu_cs_image_flag_ref(cs, &iview->view, layer);
-}
-
-template <chip CHIP>
-static void
-r2d_src_stencil(struct tu_cmd_buffer *cmd,
-                struct tu_cs *cs,
-                const struct tu_image_view *iview,
-                uint32_t layer,
-                VkFilter filter)
-{
-   tu_cs_emit_pkt4(cs, TPL1_A2D_SRC_TEXTURE_INFO(CHIP,).reg, 5);
-   tu_cs_emit(cs, tu_image_view_stencil(iview, TPL1_A2D_SRC_TEXTURE_INFO) & ~A6XX_TPL1_A2D_SRC_TEXTURE_INFO_FLAGS);
-   tu_cs_emit(cs, iview->view.TPL1_A2D_SRC_TEXTURE_SIZE);
-   tu_cs_emit_qw(cs, iview->stencil_base_addr + iview->stencil_layer_size * layer);
-   tu_cs_emit(cs, TPL1_A2D_SRC_TEXTURE_PITCH(CHIP, .pitch = iview->stencil_pitch).value);
 }
 
 template <chip CHIP>
@@ -418,27 +530,6 @@ r2d_dst(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
 }
 
 static void
-r2d_dst_depth(struct tu_cs *cs, const struct tu_image_view *iview, uint32_t layer)
-{
-   tu_cs_emit_pkt4(cs, REG_A6XX_RB_A2D_DEST_BUFFER_INFO, 4);
-   tu_cs_emit(cs, tu_image_view_depth(iview, RB_A2D_DEST_BUFFER_INFO));
-   tu_cs_emit_qw(cs, iview->depth_base_addr + iview->depth_layer_size * layer);
-   tu_cs_emit(cs, A6XX_RB_A2D_DEST_BUFFER_PITCH(iview->depth_pitch).value);
-
-   tu_cs_emit_pkt4(cs, REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, 3);
-   tu_cs_image_flag_ref(cs, &iview->view, layer);
-}
-
-static void
-r2d_dst_stencil(struct tu_cs *cs, const struct tu_image_view *iview, uint32_t layer)
-{
-   tu_cs_emit_pkt4(cs, REG_A6XX_RB_A2D_DEST_BUFFER_INFO, 4);
-   tu_cs_emit(cs, tu_image_view_stencil(iview, RB_A2D_DEST_BUFFER_INFO) & ~A6XX_RB_A2D_DEST_BUFFER_INFO_FLAGS);
-   tu_cs_emit_qw(cs, iview->stencil_base_addr + iview->stencil_layer_size * layer);
-   tu_cs_emit(cs, A6XX_RB_A2D_DEST_BUFFER_PITCH(iview->stencil_pitch).value);
-}
-
-static void
 r2d_dst_buffer(struct tu_cs *cs, enum pipe_format format, uint64_t va, uint32_t pitch,
                enum pipe_format src_format)
 {
@@ -476,27 +567,42 @@ r2d_setup_common(struct tu_cmd_buffer *cmd,
    fixup_dst_format(src_format, &dst_format, &fmt);
    enum a6xx_2d_ifmt ifmt = format_to_ifmt(dst_format);
 
-   uint32_t unknown_8c01 = 0;
+   enum a6xx_a2d_pixel_op pixel_op = PIXEL_OP_DISABLED;
+   enum adreno_rb_blend_factor color_src_factor = FACTOR_ZERO;
+   enum adreno_rb_blend_factor color_dst_factor = FACTOR_ZERO;
+   enum adreno_rb_blend_factor alpha_src_factor = FACTOR_ZERO;
+   enum adreno_rb_blend_factor alpha_dst_factor = FACTOR_ZERO;
 
    /* note: the only format with partial clearing is D24S8 */
    if (dst_format == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
       /* preserve stencil channel */
-      if (aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT)
-         unknown_8c01 = 0x08000041;
+      if (aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT) {
+         pixel_op = PIXEL_OP_BLENDING;
+         color_src_factor = FACTOR_ONE;
+         alpha_dst_factor = FACTOR_ONE;
+      }
       /* preserve depth channels */
-      if (aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT)
-         unknown_8c01 = 0x00084001;
+      if (aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT) {
+         pixel_op = PIXEL_OP_BLENDING;
+         color_dst_factor = FACTOR_ONE;
+         alpha_src_factor = FACTOR_ONE;
+      }
    }
 
-   tu_cs_emit_pkt4(cs, REG_A6XX_RB_A2D_PIXEL_CNTL, 1);
-   tu_cs_emit(cs, unknown_8c01);    // TODO: seem to be always 0 on A7XX
+   tu_cs_emit_regs(cs, A6XX_RB_A2D_PIXEL_CNTL(
+      .pixel_op = pixel_op,
+      .color_src_factor = color_src_factor,
+      .color_dst_factor = color_dst_factor,
+      .alpha_src_factor = alpha_src_factor,
+      .alpha_dst_factor = alpha_dst_factor,
+   ));
 
    tu_cs_emit_regs(cs, A6XX_RB_A2D_BLT_CNTL(
       .rotate = (enum a6xx_rotation) blit_param,
       .solid_color = clear,
       .color_format = fmt,
       .scissor = scissor,
-      .d24s8 = fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 && !clear,
+      .is_src_yuv = fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 && !clear,
       .mask = 0xf,
       .ifmt = util_format_is_srgb(dst_format) ? R2D_UNORM8_SRGB : ifmt,
    ));
@@ -506,7 +612,7 @@ r2d_setup_common(struct tu_cmd_buffer *cmd,
       .solid_color = clear,
       .color_format = fmt,
       .scissor = scissor,
-      .d24s8 = fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 && !clear,
+      .is_src_yuv = fmt == FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 && !clear,
       .mask = 0xf,
       .ifmt = util_format_is_srgb(dst_format) ? R2D_UNORM8_SRGB : ifmt,
    ));
@@ -797,6 +903,40 @@ build_ms_copy_fs_shader(void)
 }
 
 static nir_shader *
+build_ms_resolve_fs_shader(unsigned samples)
+{
+   nir_builder _b =
+      nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, NULL,
+                                     "ms%u resolve fs", samples);
+   nir_builder *b = &_b;
+
+   nir_variable *out_color =
+      nir_create_variable_with_location(b->shader, nir_var_shader_out,
+                                        FRAG_RESULT_DATA0, glsl_vec4_type());
+   nir_variable *in_coords =
+      nir_create_variable_with_location(b->shader, nir_var_shader_in,
+                                        VARYING_SLOT_VAR0, glsl_vec_type(2));
+
+   b->shader->info.num_textures = 1;
+   BITSET_SET(b->shader->info.textures_used, 0);
+   BITSET_SET(b->shader->info.textures_used_by_txf, 0);
+
+   nir_def *coord = nir_f2i32(b, nir_load_var(b, in_coords));
+
+   nir_def *sum = NULL;
+   for (unsigned i = 0; i < samples; i++) {
+      nir_def *tex = nir_txf_ms(b, coord, nir_imm_int(b, i),
+                                .texture_index = 0, .sampler_index = 0,
+                                .dim = GLSL_SAMPLER_DIM_MS,
+                                .dest_type = nir_type_float32);
+      sum = sum ? nir_fadd(b, sum, tex) : tex;
+   }
+
+   nir_store_var(b, out_color, nir_fmul_imm(b, sum, 1.0 / samples), 0xf);
+   return b->shader;
+}
+
+static nir_shader *
 build_clear_fs_shader(unsigned mrts)
 {
    nir_builder _b =
@@ -870,6 +1010,10 @@ tu_init_clear_blit_shaders(struct tu_device *dev)
    compile_shader(dev, build_blit_fs_shader(false), 0, &offset, GLOBAL_SH_FS_BLIT);
    compile_shader(dev, build_blit_fs_shader(true), 0, &offset, GLOBAL_SH_FS_BLIT_ZSCALE);
    compile_shader(dev, build_ms_copy_fs_shader(), 0, &offset, GLOBAL_SH_FS_COPY_MS);
+   for (unsigned i = 0; i < 3; i++) {
+      compile_shader(dev, build_ms_resolve_fs_shader(2 << i), 0, &offset,
+                     (enum global_shader) (GLOBAL_SH_FS_RESOLVE_MS2 + i));
+   }
 
    for (uint32_t num_rts = 0; num_rts <= MAX_RTS; num_rts++) {
       compile_shader(dev, build_clear_fs_shader(num_rts), num_rts, &offset,
@@ -907,10 +1051,15 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
 
    enum global_shader fs_id = GLOBAL_SH_FS_BLIT;
 
-   if (z_scale)
+   if (z_scale) {
       fs_id = GLOBAL_SH_FS_BLIT_ZSCALE;
-   else if (src_samples != VK_SAMPLE_COUNT_1_BIT)
-      fs_id = GLOBAL_SH_FS_COPY_MS;
+   } else if (src_samples != VK_SAMPLE_COUNT_1_BIT) {
+      /* COPY_MS reads load_sample_id, which is 0 on a 1x destination. */
+      fs_id = dst_samples == VK_SAMPLE_COUNT_1_BIT
+                 ? (enum global_shader) (GLOBAL_SH_FS_RESOLVE_MS2 +
+                                         util_logbase2(src_samples) - 1)
+                 : GLOBAL_SH_FS_COPY_MS;
+   }
 
    unsigned num_rts = util_bitcount(rts_mask);
    if (type == R3D_CLEAR)
@@ -988,7 +1137,7 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
 
    tu_cs_emit_regs(cs, VPC_RAST_STREAM_CNTL(CHIP));
    if (CHIP == A6XX) {
-      tu_cs_emit_regs(cs, VPC_UNKNOWN_9107(CHIP));
+      tu_cs_emit_regs(cs, PC_RAST_STREAM_CNTL(CHIP));
    } else {
       if (CHIP == A7XX)
          tu_cs_emit_regs(cs, VPC_RAST_STREAM_CNTL_V2(CHIP));
@@ -1153,15 +1302,20 @@ r3d_clear_value(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum pipe_format fo
    case PIPE_FORMAT_Z24X8_UNORM:
    case PIPE_FORMAT_Z24_UNORM_S8_UINT: {
       /* cleared as r8g8b8a8_unorm using special format */
-      uint32_t tmp = tu_pack_float32_for_unorm(val->depthStencil.depth, 24);
+      uint32_t tmp = tu_pack_float32_for_unorm_depth(val->depthStencil.depth, 24);
       coords[0] = fui((tmp & 0xff) / 255.0f);
       coords[1] = fui((tmp >> 8 & 0xff) / 255.0f);
       coords[2] = fui((tmp >> 16 & 0xff) / 255.0f);
       coords[3] = fui((val->depthStencil.stencil & 0xff) / 255.0f);
    } break;
    case PIPE_FORMAT_Z16_UNORM:
+      coords[0] = fui(tu_quantize_float32_for_unorm_depth(val->depthStencil.depth, 16));
+      coords[1] = 0;
+      coords[2] = 0;
+      coords[3] = 0;
+      break;
    case PIPE_FORMAT_Z32_FLOAT:
-      coords[0] = fui(val->depthStencil.depth);
+      coords[0] = tu_pack_float32_for_d32(val->depthStencil.depth);
       coords[1] = 0;
       coords[2] = 0;
       coords[3] = 0;
@@ -1317,81 +1471,24 @@ r3d_src_buffer(struct tu_cmd_buffer *cmd,
 
 template <chip CHIP>
 static void
-r3d_src_depth(struct tu_cmd_buffer *cmd,
-              struct tu_cs *cs,
-              const struct tu_image_view *iview,
-              uint32_t layer,
-              VkFilter filter)
-{
-   uint32_t desc[FDL6_TEX_CONST_DWORDS];
-
-   memcpy(desc, iview->view.descriptor, sizeof(desc));
-   uint64_t va = iview->depth_base_addr;
-
-   tu_desc_set_min_line_offset<CHIP>(desc, 0);
-   tu_desc_set_tex_line_offset<CHIP>(desc, iview->depth_pitch);
-   tu_desc_set_array_slice_offset<CHIP>(desc, iview->depth_layer_size);
-   tu_desc_set_addr<CHIP>(desc, va);
-   tu_desc_set_depth<CHIP>(desc, 0);
-   tu_desc_set_format<CHIP>(desc, FMT6_32_FLOAT);
-   tu_desc_set_swiz<CHIP>(desc, tu_swiz(X, Y, Z, W));
-   tu_desc_set_type<CHIP>(desc, A6XX_TEX_2D);
-
-   r3d_src_common<CHIP>(cmd, cs, desc,
-                        iview->depth_layer_size * layer,
-                        iview->view.ubwc_layer_size * layer,
-                        VK_FILTER_NEAREST);
-}
-
-template <chip CHIP>
-static void
-r3d_src_stencil(struct tu_cmd_buffer *cmd,
-                struct tu_cs *cs,
-                const struct tu_image_view *iview,
-                uint32_t layer,
-                VkFilter filter)
-{
-   uint32_t desc[FDL6_TEX_CONST_DWORDS];
-
-   memcpy(desc, iview->view.descriptor, sizeof(desc));
-   uint64_t va = iview->stencil_base_addr;
-
-   /* Separate stencil is linear even if depth is not: */
-   tu_desc_set_ubwc<CHIP>(desc, 0);
-
-   tu_desc_set_min_line_offset<CHIP>(desc, 0);
-   tu_desc_set_tex_line_offset<CHIP>(desc, iview->stencil_pitch);
-   tu_desc_set_array_slice_offset<CHIP>(desc, iview->stencil_layer_size);
-   tu_desc_set_addr<CHIP>(desc, va);
-   tu_desc_set_depth<CHIP>(desc, 0);
-   tu_desc_set_format<CHIP>(desc, FMT6_8_UINT);
-   tu_desc_set_swiz<CHIP>(desc, tu_swiz(X, Y, Z, W));
-   tu_desc_set_type<CHIP>(desc, A6XX_TEX_2D);
-
-   r3d_src_common<CHIP>(cmd, cs, desc, iview->stencil_layer_size * layer, 0,
-                        VK_FILTER_NEAREST);
-}
-
-template <chip CHIP>
-static void
 r3d_src_load(struct tu_cmd_buffer *cmd,
              struct tu_cs *cs,
-             const struct tu_image_view *iview,
+             const struct fdl6_view *iview,
              uint32_t layer,
              VkFilter filter,
              bool override_swap)
 {
    uint32_t desc[FDL6_TEX_CONST_DWORDS];
 
-   memcpy(desc, iview->view.descriptor, sizeof(desc));
+   memcpy(desc, iview->descriptor, sizeof(desc));
 
    /* Fixup D24 formats because we always load both depth and stencil. */
-   enum pipe_format format = iview->view.format;
+   enum pipe_format format = iview->format;
    if (format == PIPE_FORMAT_X24S8_UINT ||
        format == PIPE_FORMAT_Z24X8_UNORM ||
        format == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
       enum a6xx_format tex_format;
-      if (iview->view.ubwc_enabled)
+      if (iview->ubwc_enabled)
          tex_format = FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
       else
          tex_format = FMT6_8_8_8_8_UNORM;
@@ -1408,8 +1505,8 @@ r3d_src_load(struct tu_cmd_buffer *cmd,
    tu_desc_set_swiz<CHIP>(desc, tu_swiz(X, Y, Z, W));
 
    r3d_src_common<CHIP>(cmd, cs, desc,
-                        iview->view.layer_size * layer,
-                        iview->view.ubwc_layer_size * layer,
+                        iview->layer_size * layer,
+                        iview->ubwc_layer_size * layer,
                         filter);
 }
 
@@ -1417,7 +1514,7 @@ template <chip CHIP>
 static void
 r3d_src_gmem_load(struct tu_cmd_buffer *cmd,
                   struct tu_cs *cs,
-                  const struct tu_image_view *iview,
+                  const struct fdl6_view *iview,
                   uint32_t layer)
 {
    r3d_src_load<CHIP>(cmd, cs, iview, layer, VK_FILTER_NEAREST, true);
@@ -1427,7 +1524,7 @@ template <chip CHIP>
 static void
 r3d_src_sysmem_load(struct tu_cmd_buffer *cmd,
                     struct tu_cs *cs,
-                    const struct tu_image_view *iview,
+                    const struct fdl6_view *iview,
                     uint32_t layer,
                     VkFilter filter)
 {
@@ -1438,24 +1535,24 @@ template <chip CHIP>
 static void
 r3d_src_gmem(struct tu_cmd_buffer *cmd,
              struct tu_cs *cs,
-             const struct tu_image_view *iview,
+             const struct fdl6_view *iview,
              enum pipe_format format,
              enum pipe_format dst_format,
              uint32_t gmem_offset,
              uint32_t cpp)
 {
    uint32_t desc[FDL6_TEX_CONST_DWORDS];
-   memcpy(desc, iview->view.descriptor, sizeof(desc));
+   memcpy(desc, iview->descriptor, sizeof(desc));
 
    enum a6xx_format fmt =
       blit_format_texture<CHIP>(format, TILE6_2,
-                                iview->view.is_mutable, true).fmt;
+                                iview->is_mutable, true).fmt;
    fixup_src_format(&format, dst_format, &fmt);
 
    /* patched for gmem */
    tu_desc_set_tile_mode<CHIP>(desc, TILE6_2);
 
-   if (!iview->view.is_mutable)
+   if (!iview->is_mutable)
       tu_desc_set_swap<CHIP>(desc, WZYX);
 
    /* If FDM offset is used, the last row and column extend beyond the
@@ -1533,50 +1630,6 @@ r3d_dst(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
 
 template <chip CHIP>
 static void
-r3d_dst_depth(struct tu_cs *cs, const struct tu_image_view *iview, uint32_t layer)
-{
-   tu_cs_emit_regs(cs,
-      RB_MRT_BUF_INFO(CHIP, 0, .dword = tu_image_view_depth(iview, RB_MRT_BUF_INFO)),
-      A6XX_RB_MRT_PITCH(0, iview->depth_pitch),
-      A6XX_RB_MRT_ARRAY_PITCH(0, iview->depth_layer_size),
-      A6XX_RB_MRT_BASE(0, .qword = iview->depth_base_addr + iview->depth_layer_size * layer),
-      A6XX_RB_MRT_BASE_GMEM(0),
-   );
-
-   tu_cs_emit_pkt4(cs, REG_A6XX_RB_COLOR_FLAG_BUFFER(0), 3);
-   tu_cs_image_flag_ref(cs, &iview->view, layer);
-
-   tu_cs_emit_regs(cs, RB_RENDER_CNTL(CHIP, .flag_mrts = iview->view.ubwc_enabled));
-   if (CHIP >= A7XX)
-      tu_cs_emit_regs(cs, GRAS_SU_RENDER_CNTL(CHIP));
-}
-
-static uint32_t
-tu_rb_mrt_buf_info_stencil(const struct tu_image_view *iview)
-{
-   return tu_image_view_stencil(iview, RB_MRT_BUF_INFO) &
-      ~A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN;
-}
-
-template <chip CHIP>
-static void
-r3d_dst_stencil(struct tu_cs *cs, const struct tu_image_view *iview, uint32_t layer)
-{
-   tu_cs_emit_regs(cs,
-      RB_MRT_BUF_INFO(CHIP, 0, .dword = tu_rb_mrt_buf_info_stencil(iview)),
-      A6XX_RB_MRT_PITCH(0, iview->stencil_pitch),
-      A6XX_RB_MRT_ARRAY_PITCH(0, iview->stencil_layer_size),
-      A6XX_RB_MRT_BASE(0, .qword = iview->stencil_base_addr + iview->stencil_layer_size * layer),
-      A6XX_RB_MRT_BASE_GMEM(0),
-   );
-
-   tu_cs_emit_regs(cs, RB_RENDER_CNTL(CHIP));
-   if (CHIP >= A7XX)
-      tu_cs_emit_regs(cs, GRAS_SU_RENDER_CNTL(CHIP));
-}
-
-template <chip CHIP>
-static void
 r3d_dst_buffer(struct tu_cs *cs, enum pipe_format format, uint64_t va, uint32_t pitch,
                enum pipe_format src_format)
 {
@@ -1600,23 +1653,20 @@ r3d_dst_buffer(struct tu_cs *cs, enum pipe_format format, uint64_t va, uint32_t 
 template <chip CHIP>
 static void
 r3d_dst_gmem(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-             const struct tu_image_view *iview,
+             const struct fdl6_view *iview,
              const struct tu_render_pass_attachment *att,
              bool separate_stencil, unsigned layer)
 {
-   unsigned RB_MRT_BUF_INFO;
+   unsigned RB_MRT_BUF_INFO = iview->RB_MRT_BUF_INFO;
    unsigned gmem_offset;
 
    if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
       if (!separate_stencil) {
-         RB_MRT_BUF_INFO = tu_image_view_depth(iview, RB_MRT_BUF_INFO);
          gmem_offset = tu_attachment_gmem_offset(cmd, att, layer);
       } else {
-         RB_MRT_BUF_INFO = tu_rb_mrt_buf_info_stencil(iview);
          gmem_offset = tu_attachment_gmem_offset_stencil(cmd, att, layer);
       }
    } else {
-      RB_MRT_BUF_INFO = iview->view.RB_MRT_BUF_INFO;
       gmem_offset = tu_attachment_gmem_offset(cmd, att, layer);
    }
 
@@ -1894,16 +1944,8 @@ struct blit_ops {
                       uint64_t va, uint32_t pitch,
                       uint32_t width, uint32_t height,
                       enum pipe_format dst_format);
-   void (*src_depth)(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-                     const struct tu_image_view *iview,
-                     uint32_t layer, VkFilter filter);
-   void (*src_stencil)(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
-                       const struct tu_image_view *iview,
-                       uint32_t layer, VkFilter filter);
    void (*dst)(struct tu_cs *cs, const struct fdl6_view *iview, uint32_t layer,
                enum pipe_format src_format);
-   void (*dst_depth)(struct tu_cs *cs, const struct tu_image_view *iview, uint32_t layer);
-   void (*dst_stencil)(struct tu_cs *cs, const struct tu_image_view *iview, uint32_t layer);
    void (*dst_buffer)(struct tu_cs *cs, enum pipe_format format, uint64_t va, uint32_t pitch,
                       enum pipe_format src_format);
    void (*setup)(struct tu_cmd_buffer *cmd,
@@ -1927,11 +1969,7 @@ static const struct blit_ops r2d_ops = {
    .clear_value = r2d_clear_value,
    .src = r2d_src<CHIP>,
    .src_buffer = r2d_src_buffer<CHIP>,
-   .src_depth = r2d_src_depth<CHIP>,
-   .src_stencil = r2d_src_stencil<CHIP>,
    .dst = r2d_dst<CHIP>,
-   .dst_depth = r2d_dst_depth,
-   .dst_stencil = r2d_dst_stencil,
    .dst_buffer = r2d_dst_buffer,
    .setup = r2d_setup<CHIP>,
    .run = r2d_run,
@@ -1944,11 +1982,7 @@ static const struct blit_ops r3d_ops = {
    .clear_value = r3d_clear_value,
    .src = r3d_src<CHIP>,
    .src_buffer = r3d_src_buffer<CHIP>,
-   .src_depth = r3d_src_depth<CHIP>,
-   .src_stencil = r3d_src_stencil<CHIP>,
    .dst = r3d_dst<CHIP>,
-   .dst_depth = r3d_dst_depth<CHIP>,
-   .dst_stencil = r3d_dst_stencil<CHIP>,
    .dst_buffer = r3d_dst_buffer<CHIP>,
    .setup = r3d_setup<CHIP>,
    .run = r3d_run,
@@ -2019,14 +2053,14 @@ pack_blit_event_clear_value(const VkClearValue *val, enum pipe_format format, ui
    switch (format) {
    case PIPE_FORMAT_Z24X8_UNORM:
    case PIPE_FORMAT_Z24_UNORM_S8_UINT:
-      clear_value[0] = tu_pack_float32_for_unorm(val->depthStencil.depth, 24) |
+      clear_value[0] = tu_pack_float32_for_unorm_depth(val->depthStencil.depth, 24) |
                        val->depthStencil.stencil << 24;
       return;
    case PIPE_FORMAT_Z16_UNORM:
-      clear_value[0] = tu_pack_float32_for_unorm(val->depthStencil.depth, 16);
+      clear_value[0] = tu_pack_float32_for_unorm_depth(val->depthStencil.depth, 16);
       return;
    case PIPE_FORMAT_Z32_FLOAT:
-      clear_value[0] = fui(val->depthStencil.depth);
+      clear_value[0] = tu_pack_float32_for_d32(val->depthStencil.depth);
       return;
    case PIPE_FORMAT_S8_UINT:
       clear_value[0] = val->depthStencil.stencil;
@@ -2041,6 +2075,9 @@ pack_blit_event_clear_value(const VkClearValue *val, enum pipe_format format, ui
       for (int i = 0; i < 3; i++)
          tmp[i] = util_format_linear_to_srgb_float(tmp[i]);
    }
+
+   if (tu_pack_float32_for_color(format, tmp, clear_value))
+      return;
 
 #define PACK_F(type) util_format_##type##_pack_rgba_float \
    ( (uint8_t*) &clear_value[0], 0, tmp, 0, 1, 1)
@@ -2122,79 +2159,30 @@ event_blit_setup(struct tu_cs *cs,
                         .buffer_id = buffer_id));
 }
 
-struct event_blit_dst_view {
-   const struct tu_image *image;
-   const struct fdl6_view *view;
-
-   uint32_t layer;
-
-   uint64_t depth_addr;
-   uint32_t depth_pitch;
-
-   uint64_t stencil_addr;
-   uint32_t stencil_pitch;
-};
-
-static event_blit_dst_view
-blt_view_from_tu_view(const struct tu_image_view *iview,
-                      uint32_t layer)
-{
-   struct event_blit_dst_view blt_view;
-   blt_view.image = iview->image;
-   blt_view.view = &iview->view;
-   blt_view.layer = layer;
-
-   if (iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-      blt_view.depth_addr =
-         iview->depth_base_addr + iview->depth_layer_size * layer;
-      blt_view.depth_pitch = iview->depth_pitch;
-
-      blt_view.stencil_addr =
-         iview->stencil_base_addr + iview->stencil_layer_size * layer;
-      blt_view.stencil_pitch = iview->stencil_pitch;
-   }
-   return blt_view;
-}
-
 template <chip CHIP>
 static void
 event_blit_run(struct tu_cmd_buffer *cmd,
                struct tu_cs *cs,
                const struct tu_render_pass_attachment *att,
-               const event_blit_dst_view *blt_view,
+               const struct fdl6_view *fdl_view,
+               uint32_t layer,
                bool separate_stencil)
 {
    tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, 4);
-   if (blt_view->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-      if (!separate_stencil) {
-         tu_cs_emit(cs, tu_fdl_view_depth(blt_view->view, RB_RESOLVE_SYSTEM_BUFFER_INFO));
-         tu_cs_emit_qw(cs, blt_view->depth_addr);
-         tu_cs_emit(cs, A6XX_RB_A2D_DEST_BUFFER_PITCH(blt_view->depth_pitch).value);
+   tu_cs_emit(cs, fdl_view->RB_RESOLVE_SYSTEM_BUFFER_INFO);
+   tu_cs_image_ref_2d<CHIP>(cs, fdl_view, layer, false);
 
-         tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE, 3);
-         tu_cs_image_flag_ref(cs, blt_view->view, blt_view->layer);
-      } else {
-         tu_cs_emit(cs, tu_fdl_view_stencil(blt_view->view, RB_RESOLVE_SYSTEM_BUFFER_INFO) &
-                           ~A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_FLAGS);
-         tu_cs_emit_qw(cs, blt_view->stencil_addr);
-         tu_cs_emit(cs, A6XX_RB_RESOLVE_SYSTEM_BUFFER_PITCH(blt_view->stencil_pitch).value);
-      }
-   } else {
-      tu_cs_emit(cs, blt_view->view->RB_RESOLVE_SYSTEM_BUFFER_INFO);
-      tu_cs_image_ref_2d<CHIP>(cs, blt_view->view, blt_view->layer, false);
-
-      tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE, 3);
-      tu_cs_image_flag_ref(cs, blt_view->view, blt_view->layer);
-   }
+   tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE, 3);
+   tu_cs_image_flag_ref(cs, fdl_view, layer);
 
    if (att) {
       if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT && separate_stencil) {
          tu_cs_emit_regs(
             cs, A6XX_RB_RESOLVE_GMEM_BUFFER_BASE(tu_attachment_gmem_offset_stencil(
-                   cmd, att, blt_view->layer)));
+                   cmd, att, layer)));
       } else {
          tu_cs_emit_regs(cs, A6XX_RB_RESOLVE_GMEM_BUFFER_BASE(tu_attachment_gmem_offset(
-                                cmd, att, blt_view->layer)));
+                                cmd, att, layer)));
       }
    }
 
@@ -2215,6 +2203,7 @@ tu7_generic_layer_clear(struct tu_cmd_buffer *cmd,
    const struct tu_render_pass_attachment *att =
       &cmd->state.pass->attachments[a];
    const struct tu_image_view *iview = cmd->state.attachments[a];
+   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
 
    uint32_t clear_vals[4] = {};
    pack_blit_event_clear_value(value, format, clear_vals);
@@ -2222,10 +2211,8 @@ tu7_generic_layer_clear(struct tu_cmd_buffer *cmd,
    tu_cs_emit_pkt4(cs, REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, 4);
    tu_cs_emit_array(cs, clear_vals, 4);
 
-   event_blit_dst_view blt_view = blt_view_from_tu_view(iview, layer);
-
    event_blit_setup(cs, buffer_id, att, BLIT_EVENT_CLEAR, clear_mask);
-   event_blit_run<A7XX>(cmd, cs, att, &blt_view, separate_stencil);
+   event_blit_run<A7XX>(cmd, cs, att, fdl_view, layer, separate_stencil);
 }
 
 
@@ -2289,6 +2276,7 @@ tu6_clear_lrz(struct tu_cmd_buffer *cmd,
 
    trace_start_slow_clear_lrz(&cmd->trace, &cmd->cs, cmd, image->vk.format,
                               image->vk.extent.width, image->vk.extent.height);
+   trace_warning_slow_clear_lrz(&cmd->trace, cs, cmd);
 
    /* It is assumed that LRZ cache is invalidated at this point for
     * the writes here to become visible to LRZ.
@@ -2298,6 +2286,7 @@ tu6_clear_lrz(struct tu_cmd_buffer *cmd,
     * writing whole cache lines we assume to be 64 bytes.
     */
    tu_emit_event_write<CHIP>(cmd, &cmd->cs, FD_CACHE_CLEAN);
+   tu_cs_emit_wfi(cs);
 
    const unsigned lrz_buffers = CHIP >= A7XX ? 2 : 1;
    for (unsigned i = 0; i < lrz_buffers; i++) {
@@ -3724,6 +3713,20 @@ tu_CmdFillBuffer(VkCommandBuffer commandBuffer,
 }
 TU_GENX(tu_CmdFillBuffer);
 
+/* a702's texture pipe silently returns one sample instead of averaging. */
+static bool
+r2d_can_resolve(const struct tu_device *dev, VkFormat format)
+{
+   if (!dev->physical_device->info->props.is_a702)
+      return true;
+
+   if (vk_format_is_int(format) ||
+       vk_format_is_depth_or_stencil(format))
+      return true;
+
+   return tu_format_linear_filtering_supported(dev->physical_device, format);
+}
+
 template <chip CHIP>
 VKAPI_ATTR void VKAPI_CALL
 tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
@@ -3732,7 +3735,6 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(tu_image, src_image, pResolveImageInfo->srcImage);
    VK_FROM_HANDLE(tu_image, dst_image, pResolveImageInfo->dstImage);
-   const struct blit_ops *ops = &r2d_ops<CHIP>;
    struct tu_cs *cs = &cmd->cs;
 
    trace_start_resolve_image(&cmd->trace, &cmd->cs, cmd, src_image->vk.format,
@@ -3742,9 +3744,17 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
       vk_format_to_pipe_format(src_image->vk.format);
    enum pipe_format dst_format =
       vk_format_to_pipe_format(dst_image->vk.format);
+
+   VkSampleCountFlagBits src_samples =
+      (VkSampleCountFlagBits) src_image->layout[0].nr_samples;
+   bool shader_resolve = !r2d_can_resolve(cmd->device, src_image->vk.format);
+   const struct blit_ops *ops =
+      shader_resolve ? &r3d_ops<CHIP> : &r2d_ops<CHIP>;
+
    ops->setup(cmd, cs, src_format, dst_format,
               VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst_image->layout[0].ubwc, 
-              VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
+              shader_resolve ? src_samples : VK_SAMPLE_COUNT_1_BIT,
+              VK_SAMPLE_COUNT_1_BIT);
 
    for (uint32_t i = 0; i < pResolveImageInfo->regionCount; ++i) {
       const VkImageResolve2 *info = &pResolveImageInfo->pRegions[i];
@@ -3769,6 +3779,10 @@ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
 
    ops->teardown(cmd, cs);
 
+   /* The 3D path leaves its own pipeline bound. */
+   if (ops == &r3d_ops<CHIP>)
+      tu_disable_draw_states(cmd, cs);
+
    trace_end_resolve_image(&cmd->trace, &cmd->cs);
 }
 TU_GENX(tu_CmdResolveImage2);
@@ -3791,7 +3805,8 @@ resolve_sysmem(struct tu_cmd_buffer *cmd,
    const struct blit_ops *ops = &r2d_ops<CHIP>;
 
    /* A2D does not support "unresolve". */
-   if (dst->image->layout[0].nr_samples > 1) {
+   if (dst->image->layout[0].nr_samples > 1 ||
+       !r2d_can_resolve(cmd->device, vk_src_format)) {
       ops = &r3d_ops<CHIP>;
    }
 
@@ -3800,8 +3815,14 @@ resolve_sysmem(struct tu_cmd_buffer *cmd,
    enum pipe_format src_format = vk_format_to_pipe_format(vk_src_format);
    enum pipe_format dst_format = vk_format_to_pipe_format(vk_dst_format);
 
+   bool src_separate_stencil =
+      src_separate_ds && (vk_src_format == VK_FORMAT_S8_UINT || vk_dst_format == VK_FORMAT_S8_UINT);
+   bool dst_separate_stencil = dst_separate_ds && (vk_dst_format == VK_FORMAT_S8_UINT);
+   const struct fdl6_view *src_fdl_view = tu_image_view_fdl_view(src, src_separate_stencil);
+   const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst, dst_separate_stencil);
+
    ops->setup(cmd, cs, src_format, dst_format,
-              VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst->view.ubwc_enabled,
+              VK_IMAGE_ASPECT_COLOR_BIT, 0, false, dst_fdl_view->ubwc_enabled,
               (VkSampleCountFlagBits)src->image->layout[0].nr_samples,
               (VkSampleCountFlagBits)dst->image->layout[0].nr_samples);
 
@@ -3812,34 +3833,22 @@ resolve_sysmem(struct tu_cmd_buffer *cmd,
       if (per_layer_rect)
          ops->coords(cmd, cs, rect[i].offset, rect[i].offset, rect[i].extent);
 
-      if (src_separate_ds) {
-         if (vk_src_format == VK_FORMAT_D32_SFLOAT || vk_dst_format == VK_FORMAT_D32_SFLOAT) {
-            ops->src_depth(cmd, cs, src, i, VK_FILTER_NEAREST);
-         } else {
-            ops->src_stencil(cmd, cs, src, i, VK_FILTER_NEAREST);
-         }
+      if (ops == &r3d_ops<CHIP>) {
+         r3d_src_sysmem_load<CHIP>(cmd, cs, src_fdl_view, i, VK_FILTER_NEAREST);
       } else {
-         if (ops == &r3d_ops<CHIP>) {
-            r3d_src_sysmem_load<CHIP>(cmd, cs, src, i, VK_FILTER_NEAREST);
-         } else {
-            ops->src(cmd, cs, &src->view, i, VK_FILTER_NEAREST, dst_format);
-         }
+         ops->src(cmd, cs, src_fdl_view, i, VK_FILTER_NEAREST, dst_format);
       }
 
-      if (dst_separate_ds) {
-         if (vk_dst_format == VK_FORMAT_D32_SFLOAT) {
-            ops->dst_depth(cs, dst, i);
-         } else {
-            ops->dst_stencil(cs, dst, i);
-         }
-      } else {
-         ops->dst(cs, &dst->view, i, src_format);
-      }
+      ops->dst(cs, dst_fdl_view, i, src_format);
 
       ops->run(cmd, cs);
    }
 
    ops->teardown(cmd, cs);
+
+   /* The 3D path leaves its own pipeline bound. */
+   if (ops == &r3d_ops<CHIP>)
+      tu_disable_draw_states(cmd, cs);
 
    trace_end_sysmem_resolve(&cmd->rp_trace, cs);
 }
@@ -3934,12 +3943,6 @@ clear_image_cp_blit(struct tu_cmd_buffer *cmd,
    uint32_t level_count = vk_image_subresource_level_count(&image->vk, range);
    uint32_t layer_count = vk_image_subresource_layer_count(&image->vk, range);
    struct tu_cs *cs = &cmd->cs;
-   enum pipe_format format;
-   if (image->vk.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) {
-      format = PIPE_FORMAT_R32_UINT;
-   } else {
-      format = tu_aspects_to_plane(image->vk.format, aspect_mask);
-   }
 
    if (image->layout[0].depth0 > 1) {
       assert(layer_count == 1);
@@ -3947,11 +3950,24 @@ clear_image_cp_blit(struct tu_cmd_buffer *cmd,
    }
 
    const struct blit_ops *ops = image->layout[0].nr_samples > 1 ? &r3d_ops<CHIP> : &r2d_ops<CHIP>;
+   const bool e5b9g9r9_as_u32 =
+      image->vk.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
+      ops == &r2d_ops<CHIP>;
+
+   enum pipe_format format;
+   if (e5b9g9r9_as_u32) {
+      format = PIPE_FORMAT_R32_UINT;
+   } else {
+      format = tu_aspects_to_plane(image->vk.format, aspect_mask);
+   }
+   if (format == PIPE_FORMAT_R64_SINT || format == PIPE_FORMAT_R64_UINT) {
+      format = PIPE_FORMAT_R32G32_UINT;
+   }
 
    ops->setup(cmd, cs, format, format, aspect_mask, 0, true, image->layout[0].ubwc,
               (VkSampleCountFlagBits) image->layout[0].nr_samples,
               (VkSampleCountFlagBits) image->layout[0].nr_samples);
-   if (image->vk.format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32)
+   if (e5b9g9r9_as_u32)
       ops->clear_value(cmd, cs, PIPE_FORMAT_R9G9B9E5_FLOAT, clear_value);
    else
       ops->clear_value(cmd, cs, format, clear_value);
@@ -4056,32 +4072,7 @@ clear_image_event_blit(struct tu_cmd_buffer *cmd,
       tu_image_view_copy_blit<A7XX>(&dst, image, format, &subresource, 0, false);
 
       for (uint32_t layer = 0; layer < layer_count; layer++) {
-
-         struct event_blit_dst_view blt_view = {
-            .image = image,
-            .view = &dst,
-            .layer = layer,
-         };
-
-         if (image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-            uint32_t real_level = range->baseMipLevel + level;
-            uint32_t real_layer = range->baseArrayLayer + layer;
-            if (aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT) {
-               struct fdl_layout *layout = &image->layout[0];
-               blt_view.depth_addr =
-                  image->iova +
-                  fdl_surface_offset(layout, real_level, real_layer);
-               blt_view.depth_pitch = fdl_pitch(layout, real_level);
-            } else {
-               struct fdl_layout *layout = &image->layout[1];
-               blt_view.stencil_addr =
-                  image->iova +
-                  fdl_surface_offset(layout, real_level, real_layer);
-               blt_view.stencil_pitch = fdl_pitch(layout, real_level);
-            }
-         }
-
-         event_blit_run<A7XX>(cmd, cs, NULL, &blt_view,
+         event_blit_run<A7XX>(cmd, cs, NULL, &dst, layer,
                               aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT);
       }
    }
@@ -4337,6 +4328,8 @@ tu_clear_sysmem_attachments(struct tu_cmd_buffer *cmd,
          if (attachments[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
             z_clear = true;
             z_clear_val = attachments[i].clearValue.depthStencil.depth;
+            if (cmd->state.pass->attachments[a].format == VK_FORMAT_D16_UNORM)
+               z_clear_val = tu_quantize_float32_for_unorm_depth(z_clear_val, 16);
          }
 
          if (attachments[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
@@ -4631,13 +4624,13 @@ tu_emit_clear_gmem_attachment(struct tu_cmd_buffer *cmd,
       if (fdm_rect) {
             struct apply_gmem_clear_coords_state state = {
                .view = layer,
-               .rect = *fdm_rect,
+               .rect = per_layer_render_area ? cmd->state.render_areas[layer] : *fdm_rect,
             };
             tu_create_fdm_bin_patchpoint(cmd, cs, 3, TU_FDM_SKIP_BINNING,
                                          fdm_apply_gmem_clear_coords, state);
-      }
-      if (per_layer_render_area)
+      } else if (per_layer_render_area) {
          tu6_emit_blit_scissor(cmd, cs, layer, false);
+      }
       if (att->format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
          if (mask & VK_IMAGE_ASPECT_DEPTH_BIT) {
             uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, VK_FORMAT_D32_SFLOAT);
@@ -4985,7 +4978,10 @@ clear_sysmem_attachment(struct tu_cmd_buffer *cmd,
       format = PIPE_FORMAT_R32_UINT;
    }
 
-   ops->setup(cmd, cs, format, format, clear_mask, 0, true, iview->view.ubwc_enabled,
+   bool separate_stencil = separate_ds && vk_format == VK_FORMAT_S8_UINT;
+   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
+
+   ops->setup(cmd, cs, format, format, clear_mask, 0, true, fdl_view->ubwc_enabled,
               cmd->state.pass->attachments[a].samples,
               cmd->state.pass->attachments[a].samples);
    if (!cmd->state.per_layer_render_area) {
@@ -5004,22 +5000,15 @@ clear_sysmem_attachment(struct tu_cmd_buffer *cmd,
          ops->coords(cmd, cs, cmd->state.render_areas[i].offset, (VkOffset2D) {},
                      cmd->state.render_areas[i].extent);
       }
-      if (separate_ds) {
-         if (vk_format == VK_FORMAT_D32_SFLOAT) {
-            ops->dst_depth(cs, iview, i);
-         } else {
-            ops->dst_stencil(cs, iview, i);
-         }
+
+      if (e5b9g9r9_as_u32) {
+         struct fdl6_view view = *fdl_view;
+         view.RB_A2D_DEST_BUFFER_INFO =
+            pkt_field_set(A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT,
+                           view.RB_A2D_DEST_BUFFER_INFO, FMT6_32_UINT);
+         ops->dst(cs, &view, i, format);
       } else {
-         if (e5b9g9r9_as_u32) {
-            struct fdl6_view view = iview->view;
-            view.RB_A2D_DEST_BUFFER_INFO =
-               pkt_field_set(A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT,
-                             view.RB_A2D_DEST_BUFFER_INFO, FMT6_32_UINT);
-            ops->dst(cs, &view, i, format);
-         } else {
-            ops->dst(cs, &iview->view, i, format);
-         }
+         ops->dst(cs, fdl_view, i, format);
       }
       ops->run(cmd, cs);
    }
@@ -5096,7 +5085,8 @@ tu_clear_gmem_attachment(struct tu_cmd_buffer *cmd,
                                  attachment->used_views,
                                  per_layer_render_area,
                                  attachment->clear_mask,
-                                 &cmd->state.clear_values[a], NULL);
+                                 &cmd->state.clear_values[a],
+                                 cmd->state.fdm_enabled ? &cmd->state.render_areas[0] : NULL);
 }
 TU_GENX(tu_clear_gmem_attachment);
 
@@ -5114,7 +5104,7 @@ tu7_generic_clear_attachment(struct tu_cmd_buffer *cmd,
    const struct tu_subpass *subpass = cmd->state.subpass;
 
    trace_start_generic_clear(&cmd->rp_trace, cs, cmd, att->format,
-                             iview->view.ubwc_enabled, att->samples);
+                             tu_image_view_fdl_view(iview, false)->ubwc_enabled, att->samples);
 
    enum pipe_format format = vk_format_to_pipe_format(att->format);
    for_each_layer(i, att->used_views, cmd->state.framebuffer->layers) {
@@ -5330,6 +5320,8 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
    uint32_t buffer_id = tu_resolve_group_include_buffer<CHIP>(resolve_group, format);
    event_blit_setup(cs, buffer_id, attachment, blit_event_type, clear_mask);
 
+   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
+
    for_each_layer(i, attachment->used_views, cmd->state.framebuffer->layers) {
       if (cmd->state.pass->has_fdm && cmd->state.fdm_subsampled) {
             struct apply_blit_scissor_state state = {
@@ -5342,8 +5334,7 @@ tu_emit_blit(struct tu_cmd_buffer *cmd,
       } else if (scissor_per_layer) {
          tu6_emit_blit_scissor(cmd, cs, i, align_scissor);
       }
-      event_blit_dst_view blt_view = blt_view_from_tu_view(iview, i);
-      event_blit_run<CHIP>(cmd, cs, attachment, &blt_view, separate_stencil);
+      event_blit_run<CHIP>(cmd, cs, attachment, fdl_view, i, separate_stencil);
    }
 
    tu_flush_for_access(&cmd->state.cache, TU_ACCESS_BLIT_WRITE_GMEM,
@@ -5444,15 +5435,10 @@ load_3d_blit(struct tu_cmd_buffer *cmd,
    }
 
    const struct tu_framebuffer *fb = cmd->state.framebuffer;
-   enum pipe_format format = iview->view.format;
-   if (iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-      if (separate_stencil)
-         format = PIPE_FORMAT_S8_UINT;
-      else
-         format = PIPE_FORMAT_Z32_FLOAT;
-   }
+   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
+   enum pipe_format format = fdl_view->format;
    r3d_setup<CHIP>(cmd, cs, format, format, VK_IMAGE_ASPECT_COLOR_BIT,
-                   R3D_DST_GMEM, false, iview->view.ubwc_enabled,
+                   R3D_DST_GMEM, false, fdl_view->ubwc_enabled,
                    (VkSampleCountFlagBits)iview->image->layout[0].nr_samples,
                    att->samples);
 
@@ -5478,16 +5464,9 @@ load_3d_blit(struct tu_cmd_buffer *cmd,
                                       fdm_apply_load_coords, state);
       }
 
-      r3d_dst_gmem<CHIP>(cmd, cs, iview, att, separate_stencil, i);
+      r3d_dst_gmem<CHIP>(cmd, cs, fdl_view, att, separate_stencil, i);
 
-      if (iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-         if (separate_stencil)
-            r3d_src_stencil<CHIP>(cmd, cs, iview, i, VK_FILTER_NEAREST);
-         else
-            r3d_src_depth<CHIP>(cmd, cs, iview, i, VK_FILTER_NEAREST);
-      } else {
-         r3d_src_gmem_load<CHIP>(cmd, cs, iview, i);
-      }
+      r3d_src_gmem_load<CHIP>(cmd, cs, fdl_view, i);
 
       r3d_run(cmd, cs);
    }
@@ -5628,20 +5607,13 @@ store_cp_blit(struct tu_cmd_buffer *cmd,
               uint32_t gmem_offset,
               uint32_t cpp)
 {
+   const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst_iview, separate_stencil);
+
    r2d_setup_common<CHIP>(cmd, cs, src_format, dst_format,
                           VK_IMAGE_ASPECT_COLOR_BIT, 0, false,
-                          dst_iview->view.ubwc_enabled,
+                          dst_fdl_view->ubwc_enabled,
                           true);
-
-   if (dst_iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-      if (!separate_stencil) {
-         r2d_dst_depth(cs, dst_iview, layer);
-      } else {
-         r2d_dst_stencil(cs, dst_iview, layer);
-      }
-   } else {
-      r2d_dst<CHIP>(cs, &dst_iview->view, layer, src_format);
-   }
+   r2d_dst<CHIP>(cs, dst_fdl_view, layer, src_format);
 
    /* Note: we compute the swap here instead of using the color_swap as
     * programmed when we setup the color attachment because the attachment in
@@ -5729,6 +5701,9 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
               uint32_t gmem_offset,
               uint32_t cpp)
 {
+   const struct fdl6_view *src_fdl_view = tu_image_view_fdl_view(src_iview, separate_stencil);
+   const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst_iview, separate_stencil);
+
    /* RB_CNTL/GRAS_SC_BIN_CNTL are normally only set once and they
     * aren't set until we know whether we're HW binning or not, and we want to
     * avoid a dependence on that here to be able to store attachments before
@@ -5747,21 +5722,13 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
    }
 
    r3d_setup<CHIP>(cmd, cs, src_format, dst_format, VK_IMAGE_ASPECT_COLOR_BIT,
-                   0, false, dst_iview->view.ubwc_enabled, dst_samples, dst_samples);
+                   0, false, dst_fdl_view->ubwc_enabled, dst_samples, dst_samples);
 
    r3d_coords(cmd, cs, render_area->offset, render_area->offset, render_area->extent);
 
-   if (dst_iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-      if (!separate_stencil) {
-         r3d_dst_depth<CHIP>(cs, dst_iview, layer);
-      } else {
-         r3d_dst_stencil<CHIP>(cs, dst_iview, layer);
-      }
-   } else {
-      r3d_dst<CHIP>(cs, &dst_iview->view, layer, src_format);
-   }
+   r3d_dst<CHIP>(cs, dst_fdl_view, layer, src_format);
 
-   r3d_src_gmem<CHIP>(cmd, cs, src_iview, src_format, dst_format, gmem_offset, cpp);
+   r3d_src_gmem<CHIP>(cmd, cs, src_fdl_view, src_format, dst_format, gmem_offset, cpp);
 
    /* sync GMEM writes with CACHE. */
    tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
@@ -6235,10 +6202,12 @@ blit_subsampled_apron(struct tu_cmd_buffer *cmd,
                       unsigned count)
 {
    enum pipe_format format = vk_format_to_pipe_format(vk_format);
+   bool separate_stencil = iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT && vk_format == VK_FORMAT_S8_UINT;
+   const struct fdl6_view *fdl_view = tu_image_view_fdl_view(iview, separate_stencil);
 
    r3d_setup<CHIP>(cmd, cs, format, format, VK_IMAGE_ASPECT_COLOR_BIT,
                    R3D_USE_MULTI_BLIT | R3D_OUTSIDE_PASS | R3D_OVERLAPPING,
-                   false, iview->image->layout[0].ubwc,
+                   false, fdl_view->ubwc_enabled,
                    VK_SAMPLE_COUNT_1_BIT, VK_SAMPLE_COUNT_1_BIT);
 
    for (unsigned i = 0; i < count; i++) {
@@ -6250,18 +6219,8 @@ blit_subsampled_apron(struct tu_cmd_buffer *cmd,
 
    r3d_coords_multi(cmd, cs, dst_coord, src_coord, count);
 
-   if (iview->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-      if (vk_format == VK_FORMAT_D32_SFLOAT) {
-         r3d_src_stencil<CHIP>(cmd, cs, iview, layer, VK_FILTER_NEAREST);
-         r3d_dst_stencil<CHIP>(cs, iview, layer);
-      } else {
-         r3d_src_depth<CHIP>(cmd, cs, iview, layer, VK_FILTER_NEAREST);
-         r3d_dst_depth<CHIP>(cs, iview, layer);
-      }
-   } else {
-      r3d_src_sysmem_load<CHIP>(cmd, cs, iview, layer, VK_FILTER_NEAREST);
-      r3d_dst<CHIP>(cs, &iview->view, layer, format);
-   }
+   r3d_src_sysmem_load<CHIP>(cmd, cs, fdl_view, layer, VK_FILTER_NEAREST);
+   r3d_dst<CHIP>(cs, fdl_view, layer, format);
 
    r3d_run_multi(cmd, cs, count);
 
@@ -6291,4 +6250,3 @@ tu_blit_subsampled_apron(struct tu_cmd_buffer *cmd,
    }
 }
 TU_GENX(tu_blit_subsampled_apron);
-

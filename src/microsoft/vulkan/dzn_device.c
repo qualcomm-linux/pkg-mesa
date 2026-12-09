@@ -39,7 +39,7 @@
 #include "util/mesa-blake3.h"
 #include "util/u_dl.h"
 
-#include "util/driconf.h"
+#include "dzn_drirc.h"
 
 #include "glsl_types.h"
 
@@ -58,8 +58,6 @@
 #include "dzn_dxgi.h"
 #endif
 
-#include <directx/d3d12sdklayers.h>
-
 #define DZN_API_VERSION VK_MAKE_VERSION(1, 2, VK_HEADER_VERSION)
 
 #define MAX_TIER2_MEMORY_TYPES 4
@@ -74,6 +72,8 @@ const VkExternalMemoryHandleTypeFlags opaque_external_flag =
 static const struct vk_instance_extension_table instance_extensions = {
    .KHR_get_physical_device_properties2      = true,
    .KHR_device_group_creation                = true,
+   .KHR_external_memory_capabilities         = true,
+   .KHR_external_semaphore_capabilities      = true,
 #ifdef DZN_USE_WSI_PLATFORM
    .KHR_surface                              = true,
    .KHR_get_surface_capabilities2            = true,
@@ -145,6 +145,7 @@ dzn_physical_device_get_extensions(struct dzn_physical_device *pdev)
       .KHR_timeline_semaphore                = true,
       .KHR_uniform_buffer_standard_layout    = true,
       .EXT_buffer_device_address             = pdev->shader_model >= D3D_SHADER_MODEL_6_6,
+      .EXT_debug_marker                      = true,
       .EXT_descriptor_indexing               = pdev->shader_model >= D3D_SHADER_MODEL_6_6,
 #if defined(_WIN32)
       .EXT_external_memory_host              = pdev->dev13,
@@ -247,8 +248,8 @@ dzn_instance_destroy(struct dzn_instance *instance, const VkAllocationCallbacks 
    if (instance->d3d12_mod)
       util_dl_close(instance->d3d12_mod);
 
-   driDestroyOptionCache(&instance->dri_options);
-   driDestroyOptionInfo(&instance->available_dri_options);
+   driDestroyOptionCache(&instance->drirc.options);
+   driDestroyOptionInfo(&instance->drirc.available_options);
 
    vk_free2(vk_default_allocator(), alloc, instance);
 }
@@ -392,7 +393,7 @@ const struct vk_pipeline_cache_object_ops *const dzn_pipeline_cache_import_ops[]
    NULL,
 };
 
-static void
+static bool
 dzn_physical_device_cache_caps(struct dzn_physical_device *pdev)
 {
    D3D_FEATURE_LEVEL checklist[] = {
@@ -408,12 +409,14 @@ dzn_physical_device_cache_caps(struct dzn_physical_device *pdev)
       .pFeatureLevelsRequested = checklist,
    };
 
-   ID3D12Device1_CheckFeatureSupport(pdev->dev, D3D12_FEATURE_FEATURE_LEVELS, &levels, sizeof(levels));
+   if (FAILED(ID3D12Device1_CheckFeatureSupport(pdev->dev, D3D12_FEATURE_FEATURE_LEVELS, &levels, sizeof(levels))))
+      return false;
    pdev->feature_level = levels.MaxSupportedFeatureLevel;
 
    static const D3D_SHADER_MODEL valid_shader_models[] = {
       D3D_SHADER_MODEL_6_8 ,D3D_SHADER_MODEL_6_7, D3D_SHADER_MODEL_6_6, D3D_SHADER_MODEL_6_5,
       D3D_SHADER_MODEL_6_4, D3D_SHADER_MODEL_6_3, D3D_SHADER_MODEL_6_2, D3D_SHADER_MODEL_6_1,
+      D3D_SHADER_MODEL_6_0,
    };
    for (UINT i = 0; i < ARRAY_SIZE(valid_shader_models); ++i) {
       D3D12_FEATURE_DATA_SHADER_MODEL shader_model = { valid_shader_models[i] };
@@ -434,6 +437,11 @@ dzn_physical_device_cache_caps(struct dzn_physical_device *pdev)
          break;
       }
    }
+
+   if (pdev->feature_level < D3D_FEATURE_LEVEL_11_0 ||
+       pdev->shader_model < D3D_SHADER_MODEL_6_0 ||
+       pdev->root_sig_version < D3D_ROOT_SIGNATURE_VERSION_1_1)
+      return false;
 
    ID3D12Device1_CheckFeatureSupport(pdev->dev, D3D12_FEATURE_ARCHITECTURE1, &pdev->architecture, sizeof(pdev->architecture));
    ID3D12Device1_CheckFeatureSupport(pdev->dev, D3D12_FEATURE_D3D12_OPTIONS, &pdev->options, sizeof(pdev->options));
@@ -470,7 +478,7 @@ dzn_physical_device_cache_caps(struct dzn_physical_device *pdev)
                        VK_QUEUE_TRANSFER_BIT,
          .queueCount = 4,
          .timestampValidBits = 64,
-         .minImageTransferGranularity = { 0, 0, 0 },
+         .minImageTransferGranularity = { 1, 1, 1 },
       },
       .desc = {
          .Type = D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -483,7 +491,7 @@ dzn_physical_device_cache_caps(struct dzn_physical_device *pdev)
                        VK_QUEUE_TRANSFER_BIT,
          .queueCount = 8,
          .timestampValidBits = 64,
-         .minImageTransferGranularity = { 0, 0, 0 },
+         .minImageTransferGranularity = { 1, 1, 1 },
       },
       .desc = {
          .Type = D3D12_COMMAND_LIST_TYPE_COMPUTE,
@@ -499,15 +507,20 @@ dzn_physical_device_cache_caps(struct dzn_physical_device *pdev)
       .NodeMask = 0,
    };
 
-   ID3D12CommandQueue *cmdqueue;
-   ID3D12Device1_CreateCommandQueue(pdev->dev, &queue_desc,
-                                    &IID_ID3D12CommandQueue,
-                                    (void **)&cmdqueue);
+   ID3D12CommandQueue *cmdqueue = NULL;
+   if (FAILED(ID3D12Device1_CreateCommandQueue(pdev->dev, &queue_desc,
+                                               &IID_ID3D12CommandQueue,
+                                               (void **)&cmdqueue)))
+      return false;
 
-   uint64_t ts_freq;
-   ID3D12CommandQueue_GetTimestampFrequency(cmdqueue, &ts_freq);
-   pdev->timestamp_period = 1000000000.0f / ts_freq;
+   uint64_t ts_freq = 0;
+   HRESULT hr = ID3D12CommandQueue_GetTimestampFrequency(cmdqueue, &ts_freq);
    ID3D12CommandQueue_Release(cmdqueue);
+   if (FAILED(hr) || !ts_freq)
+      return false;
+
+   pdev->timestamp_period = 1000000000.0f / ts_freq;
+   return true;
 }
 
 static void
@@ -666,7 +679,7 @@ dzn_physical_device_get_features(const struct dzn_physical_device *pdev,
 
    bool support_descriptor_indexing = pdev->shader_model >= D3D_SHADER_MODEL_6_6 &&
       !(instance->debug_flags & DZN_DEBUG_NO_BINDLESS);
-   bool support_8bit = driQueryOptionb(&instance->dri_options, "dzn_enable_8bit_loads_stores") &&
+   bool support_8bit = instance->drirc.debug.enable_8bit_loads_stores &&
       pdev->options4.Native16BitShaderOpsSupported;
 
    *features = (struct vk_features) {
@@ -685,7 +698,7 @@ dzn_physical_device_get_features(const struct dzn_physical_device *pdev,
       .depthBiasClamp = true,
       .fillModeNonSolid = true,
       .depthBounds = pdev->options2.DepthBoundsTestSupported,
-      .wideLines = driQueryOptionb(&instance->dri_options, "dzn_claim_wide_lines"),
+      .wideLines = instance->drirc.debug.claim_wide_lines,
       .largePoints = false,
       .alphaToOne = false,
       .multiViewport = false,
@@ -816,6 +829,7 @@ static void
 dzn_physical_device_get_properties(const struct dzn_physical_device *pdev,
                                    struct vk_properties *properties)
 {
+   struct dzn_instance *instance = container_of(pdev->vk.instance, struct dzn_instance, vk);
    /* minimum from the D3D and Vulkan specs */
    const VkSampleCountFlags supported_sample_counts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
 
@@ -844,7 +858,7 @@ dzn_physical_device_get_properties(const struct dzn_physical_device *pdev,
       /* from here on, we simply use the minimum values from the spec for now */
       .maxTexelBufferElements = 1 << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP,
       .maxUniformBufferRange = D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * D3D12_STANDARD_VECTOR_SIZE * sizeof(float),
-      .maxStorageBufferRange = 1 << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP,
+      .maxStorageBufferRange = (1u << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP) * sizeof(uint32_t),
       .maxPushConstantsSize = 128,
       .maxMemoryAllocationCount = 4096,
       .maxSamplerAllocationCount = 4000,
@@ -1068,16 +1082,30 @@ dzn_physical_device_get_properties(const struct dzn_physical_device *pdev,
       /* VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT */
       .maxVertexAttribDivisor = UINT32_MAX,
 
-      /* VkPhysicalDeviceExternalMemoryHostPropertiesEXT */
-      .minImportedHostPointerAlignment = 65536,
+      /* VkPhysicalDeviceExternalMemoryHostPropertiesEXT
+       *
+       * Heaps opened from a host address are cross-adapter heaps. D3D12
+       * requires resources placed in cross-adapter heaps to use the default
+       * 64KB placement alignment, and a 4KB-aligned address gives the heap
+       * only 4KB alignment, after which CreatePlacedResource() rejects every
+       * buffer or linear image. So 64KB really is the minimum here.
+       */
+      .minImportedHostPointerAlignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
 
       /* VkPhysicalDeviceLayeredDriverPropertiesMSFT */
       .underlyingAPI = VK_LAYERED_DRIVER_UNDERLYING_API_D3D12_MSFT,
    };
 
-   snprintf(properties->deviceName,
-            sizeof(properties->deviceName),
-            "Microsoft Direct3D12 (%s)", pdev->desc.description);
+   if (strlen(instance->drirc.debug.force_vk_devicename) > 0) {
+      snprintf(properties->deviceName,
+               sizeof(properties->deviceName),
+               "%s",
+               instance->drirc.debug.force_vk_devicename);
+   } else {
+      snprintf(properties->deviceName,
+               sizeof(properties->deviceName),
+               "Microsoft Direct3D12 (%s)", pdev->desc.description);
+   }
    memcpy(properties->pipelineCacheUUID,
           pdev->pipeline_cache_uuid, VK_UUID_SIZE);
    memcpy(properties->driverUUID, pdev->driver_uuid, VK_UUID_SIZE);
@@ -1122,9 +1150,6 @@ dzn_physical_device_create(struct vk_instance *instance,
    pdev->desc = *desc;
    pdev->adapter = adapter;
    IUnknown_AddRef(adapter);
-   list_addtail(&pdev->vk.link, &instance->physical_devices.list);
-
-   vk_warn_non_conformant_implementation("dzn");
 
    struct dzn_instance *dzn_instance = container_of(instance, struct dzn_instance, vk);
 
@@ -1143,9 +1168,8 @@ dzn_physical_device_create(struct vk_instance *instance,
                                    dzn_instance->factory,
                                    !dzn_instance->dxil_validator);
    if (!pdev->dev) {
-      list_del(&pdev->vk.link);
-      dzn_physical_device_destroy(&pdev->vk);
-      return vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
+      result = VK_ERROR_INCOMPATIBLE_DRIVER;
+      goto fail_clean;
    }
 
    if (FAILED(ID3D12Device1_QueryInterface(pdev->dev, &IID_ID3D12Device10, (void **)&pdev->dev10)))
@@ -1156,7 +1180,11 @@ dzn_physical_device_create(struct vk_instance *instance,
       pdev->dev12 = NULL;
    if (FAILED(ID3D12Device1_QueryInterface(pdev->dev, &IID_ID3D12Device13, (void **)&pdev->dev13)))
       pdev->dev13 = NULL;
-   dzn_physical_device_cache_caps(pdev);
+   if (!dzn_physical_device_cache_caps(pdev)) {
+      result = VK_ERROR_INCOMPATIBLE_DRIVER;
+      goto fail_clean;
+   }
+
    dzn_physical_device_init_memory(pdev);
    dzn_physical_device_init_uuids(pdev);
 
@@ -1164,7 +1192,7 @@ dzn_physical_device_create(struct vk_instance *instance,
       pdev->options3.ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
 
    dzn_physical_device_get_extensions(pdev);
-   if (driQueryOptionb(&dzn_instance->dri_options, "dzn_enable_8bit_loads_stores") &&
+   if (dzn_instance->drirc.debug.enable_8bit_loads_stores &&
        pdev->options4.Native16BitShaderOpsSupported)
       pdev->vk.supported_extensions.KHR_8bit_storage = true;
    if (dzn_instance->debug_flags & DZN_DEBUG_NO_BINDLESS)
@@ -1173,15 +1201,19 @@ dzn_physical_device_create(struct vk_instance *instance,
    dzn_physical_device_get_properties(pdev, &pdev->vk.properties);
 
    result = dzn_wsi_init(pdev);
-   if (result != VK_SUCCESS || !pdev->dev) {
-      list_del(&pdev->vk.link);
-      dzn_physical_device_release(pdev);
-      vk_physical_device_finish(&pdev->vk);
-      vk_free(&instance->alloc, pdev);
-      return result;
-   }
+   if (result != VK_SUCCESS || !pdev->dev)
+      goto fail_clean;
+
+   vk_warn_non_conformant_implementation("dzn");
+   list_addtail(&pdev->vk.link, &instance->physical_devices.list);
 
    return VK_SUCCESS;
+
+fail_clean:
+   dzn_physical_device_release(pdev);
+   vk_physical_device_finish(&pdev->vk);
+   vk_free(&instance->alloc, pdev);
+   return result;
 }
 
 static DXGI_FORMAT
@@ -1723,10 +1755,11 @@ dzn_GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice,
 #if defined(_WIN32)
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
       if (pdev->dev13) {
-         pExternalBufferProperties->externalMemoryProperties.compatibleHandleTypes =
-            pExternalBufferProperties->externalMemoryProperties.exportFromImportedHandleTypes =
-            VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT | opaque_external_flag;
-         pExternalBufferProperties->externalMemoryProperties.externalMemoryFeatures = import_export_feature_flags;
+         pExternalBufferProperties->externalMemoryProperties = (VkExternalMemoryProperties) {
+            .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+            .exportFromImportedHandleTypes = 0,
+            .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+         };
          break;
       }
       FALLTHROUGH;
@@ -1745,40 +1778,55 @@ dzn_instance_add_physical_device(struct vk_instance *instance,
    struct dzn_instance *dzn_instance = container_of(instance, struct dzn_instance, vk);
    if ((dzn_instance->debug_flags & DZN_DEBUG_WARP) &&
        !desc->is_warp)
-      return VK_SUCCESS;
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
 
    return dzn_physical_device_create(instance, adapter, desc);
+}
+
+void
+dzn_instance_destroy_physical_devices(struct vk_instance *instance)
+{
+   list_for_each_entry_safe(struct vk_physical_device, pdevice,
+                            &instance->physical_devices.list, link) {
+      list_del(&pdevice->link);
+      dzn_physical_device_destroy(pdevice);
+   }
 }
 
 static VkResult
 dzn_enumerate_physical_devices(struct vk_instance *instance)
 {
+   struct dzn_instance *dzn_instance =
+      container_of(instance, struct dzn_instance, vk);
+   if (!dzn_instance->d3d12_mod)
+      return VK_SUCCESS;
+
    VkResult result = dzn_enumerate_physical_devices_dxcore(instance);
 #ifdef _WIN32
-   if (result != VK_SUCCESS)
+   if (result == VK_ERROR_INCOMPATIBLE_DRIVER ||
+       result == VK_ERROR_INITIALIZATION_FAILED)
       result = dzn_enumerate_physical_devices_dxgi(instance);
 #endif
+   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
+      return VK_SUCCESS;
+
+   if (result != VK_SUCCESS)
+      dzn_instance_destroy_physical_devices(instance);
 
    return result;
 }
 
-static const driOptionDescription dzn_dri_options[] = {
-   DRI_CONF_SECTION_DEBUG
-      DRI_CONF_DZN_CLAIM_WIDE_LINES(false)
-      DRI_CONF_DZN_ENABLE_8BIT_LOADS_STORES(false)
-      DRI_CONF_DZN_DISABLE(false)
-      DRI_CONF_VK_WSI_FORCE_SWAPCHAIN_TO_CURRENT_EXTENT(false)
-   DRI_CONF_SECTION_END
-};
-
 static void
 dzn_init_dri_config(struct dzn_instance *instance)
 {
-   driParseOptionInfo(&instance->available_dri_options, dzn_dri_options,
-                      ARRAY_SIZE(dzn_dri_options));
-   driParseConfigFiles(&instance->dri_options, &instance->available_dri_options, 0, "dzn", NULL, NULL,
-                       instance->vk.app_info.app_name, instance->vk.app_info.app_version,
-                       instance->vk.app_info.engine_name, instance->vk.app_info.engine_version);
+   dzn_parse_dri_options(&instance->drirc,
+                         &(driConfigFileParseParams) {
+                            .driverName = "dzn",
+                            .applicationName = instance->vk.app_info.app_name,
+                            .applicationVersion = instance->vk.app_info.app_version,
+                            .engineName = instance->vk.app_info.engine_name,
+                            .engineVersion = instance->vk.app_info.engine_version,
+                         });
 }
 
 static VkResult
@@ -1841,36 +1889,34 @@ dzn_instance_create(const VkInstanceCreateInfo *pCreateInfo,
    }
 #endif
 
-   if (missing_validator) {
-      dzn_instance_destroy(instance, pAllocator);
-      return vk_error(NULL, VK_ERROR_INITIALIZATION_FAILED);
+   if (!missing_validator) {
+      instance->d3d12_mod = util_dl_open(UTIL_DL_PREFIX "d3d12" UTIL_DL_EXT);
+      if (instance->d3d12_mod) {
+         instance->d3d12.serialize_root_sig =
+            d3d12_get_serialize_root_sig(instance->d3d12_mod);
+         if (!instance->d3d12.serialize_root_sig) {
+            util_dl_close(instance->d3d12_mod);
+            instance->d3d12_mod = NULL;
+         }
+      }
    }
 
-   instance->d3d12_mod = util_dl_open(UTIL_DL_PREFIX "d3d12" UTIL_DL_EXT);
-   if (!instance->d3d12_mod) {
-      dzn_instance_destroy(instance, pAllocator);
-      return vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
-   }
+   if (instance->d3d12_mod) {
+      dzn_init_dri_config(instance);
 
-   instance->d3d12.serialize_root_sig = d3d12_get_serialize_root_sig(instance->d3d12_mod);
-   if (!instance->d3d12.serialize_root_sig) {
-      dzn_instance_destroy(instance, pAllocator);
-      return vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
-   }
+      if (instance->drirc.debug.disable) {
+         dzn_instance_destroy(instance, pAllocator);
+         return vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED, "dzn_disable set, failing instance creation");
+      }
 
-   instance->factory = try_create_device_factory(instance->d3d12_mod);
+      instance->factory = try_create_device_factory(instance->d3d12_mod);
 
-   if (instance->debug_flags & DZN_DEBUG_D3D12)
-      d3d12_enable_debug_layer(instance->d3d12_mod, instance->factory);
-   if (instance->debug_flags & DZN_DEBUG_GBV)
-      d3d12_enable_gpu_validation(instance->d3d12_mod, instance->factory);
+      if (instance->debug_flags & DZN_DEBUG_D3D12)
+         d3d12_enable_debug_layer(instance->d3d12_mod, instance->factory);
+      if (instance->debug_flags & DZN_DEBUG_GBV)
+         d3d12_enable_gpu_validation(instance->d3d12_mod, instance->factory);
 
-   instance->sync_binary_type = vk_sync_binary_get_type(&dzn_sync_type);
-   dzn_init_dri_config(instance);
-
-   if (driQueryOptionb(&instance->dri_options, "dzn_disable")) {
-      dzn_instance_destroy(instance, pAllocator);
-      return vk_errorf(NULL, VK_ERROR_INITIALIZATION_FAILED, "dzn_disable set, failing instance creation");
+      instance->sync_binary_type = vk_sync_binary_get_type(&dzn_sync_type);
    }
 
    *out = dzn_instance_to_handle(instance);
@@ -2760,7 +2806,15 @@ dzn_device_memory_create(struct dzn_device *device,
       if (!device->dev13)
          goto cleanup;
 
-      if (FAILED(ID3D12Device13_OpenExistingHeapFromAddress1(device->dev13, host_pointer, heap_desc.SizeInBytes, &IID_ID3D12Heap, (void**)&mem->heap)))
+      /* heap_desc.SizeInBytes has been rounded up to the heap alignment,
+       * which is 4MB for large non-dedicated allocations. Ask D3D12 to wrap
+       * exactly the range the application handed over instead.
+       */
+      if (FAILED(ID3D12Device13_OpenExistingHeapFromAddress1(device->dev13,
+                                                             host_pointer,
+                                                             mem->size,
+                                                             &IID_ID3D12Heap,
+                                                             (void**)&mem->heap)))
          goto cleanup;
 
       D3D12_HEAP_DESC desc = dzn_ID3D12Heap_GetDesc(mem->heap);
@@ -3136,7 +3190,10 @@ dzn_buffer_create(struct dzn_device *device,
 
    const VkExternalMemoryBufferCreateInfo *external_info =
       vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
-   if (external_info && external_info->handleTypes != 0)
+   const VkExternalMemoryHandleTypeFlags shared_handle_types =
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_HEAP_BIT |
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT | opaque_external_flag;
+   if (external_info && (external_info->handleTypes & shared_handle_types))
       buf->shared = true;
 
    *out = dzn_buffer_to_handle(buf);
@@ -3331,7 +3388,7 @@ dzn_BindBufferMemory2(VkDevice _device,
          desc.Flags |= mem->res_flags;
          if (FAILED(ID3D12Device1_CreatePlacedResource(device->dev, mem->heap,
                                                        pBindInfos[i].memoryOffset,
-                                                       &buffer->desc,
+                                                       &desc,
                                                        D3D12_RESOURCE_STATE_COMMON,
                                                        NULL,
                                                        &IID_ID3D12Resource,
@@ -3723,8 +3780,8 @@ dzn_GetBufferDeviceAddress(VkDevice device,
 {
    struct dzn_buffer *buffer = dzn_buffer_from_handle(pInfo->buffer);
 
-   /* Insert a pointer tag so we never return null */
-   return ((uint64_t)buffer->uav_bindless_slot << 32ull) | (0xD3ull << 56);
+   /* Tag bits 52-63 so slot zero also has a non-null address. */
+   return ((uint64_t)buffer->uav_bindless_slot << 32ull) | (0xfffull << 52);
 }
 
 VKAPI_ATTR uint64_t VKAPI_CALL

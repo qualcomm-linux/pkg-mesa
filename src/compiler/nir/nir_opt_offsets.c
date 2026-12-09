@@ -193,11 +193,12 @@ try_fold_load_store_nv(nir_builder *b,
 
    assert(offset_idx >= 0);
    nir_src src = intrin->src[offset_idx];
+   nir_src *uniform_src = nir_get_io_uniform_offset_src(intrin);
 
    int32_t min = 0;
    uint32_t max = BITFIELD_MASK(offset_bits);
 
-   if (!nir_src_is_const(src)) {
+   if (!nir_src_is_const(src) || (uniform_src && !nir_src_is_const(*uniform_src))) {
       max >>= 1;
       min = ~max;
    }
@@ -211,6 +212,11 @@ try_fold_load_store_nv(nir_builder *b,
       return false;
    }
 
+   /* We don't try to fold the offset for the uniform source on purpose,
+    * because we rely on running nir_opt_offsets before moving in the uniform
+    * source. However, we might run this pass again _after_ that, because we
+    * can eliminate a u2u64 on the _non uniform_ source and therefore might be
+    * able to fold in more constants into base. */
    return try_fold_load_store(b, intrin, state, offset_idx, min, max, false);
 }
 
@@ -269,10 +275,12 @@ try_fold_shared2(nir_builder *b,
    uint32_t excess_normal = 0, excess_st64 = 0;
    bool normal = decrease_shared2_offsets(offset0, offset1, comp_size, &excess_normal);
    bool st64 = decrease_shared2_offsets(offset0, offset1, 64 * comp_size, &excess_st64);
+   if (!normal && !st64)
+      return modified_shader;
+
    /* Use ST64 if the normal mode is impossible or using ST64 saves an addition. */
    st64 &= !normal || (excess_normal > 0 && excess_st64 == 0);
    uint32_t excess = st64 ? excess_st64 : excess_normal;
-   assert(st64 || normal);
 
    if (excess == const_offset && !modified_shader)
       return false;
@@ -387,6 +395,16 @@ process_instr(nir_builder *b, nir_instr *instr, void *s)
       return try_fold_load_store(b, intrin, state, 0, 0, get_max(state, intrin, 0), false);
    case nir_intrinsic_isbewr_nv:
       return try_fold_load_store(b, intrin, state, 1, 0, get_max(state, intrin, 0), false);
+
+   case nir_intrinsic_load_global_intel:
+      return try_fold_load_store(b, intrin, state, 0, 0, UINT32_MAX, false);
+   case nir_intrinsic_store_global_intel:
+      return try_fold_load_store(b, intrin, state, 1, 0, UINT32_MAX, false);
+   case nir_intrinsic_load_global_offset:
+      return try_fold_load_store(b, intrin, state, 1, 0, get_max(state, intrin, state->options->global_max), need_nuw);
+   case nir_intrinsic_store_global_offset:
+      return try_fold_load_store(b, intrin, state, 2, 0, get_max(state, intrin, state->options->global_max), need_nuw);
+
    default:
       return false;
    }

@@ -615,6 +615,7 @@ bool intel_device_info_i915_get_info_from_fd(int fd, struct intel_device_info *d
    get_context_param(fd, 0, I915_CONTEXT_PARAM_GTT_SIZE, &devinfo->gtt_size);
    devinfo->has_tiling_uapi = has_get_tiling(fd);
    devinfo->has_userptr_uapi = has_userptr(fd);
+   devinfo->has_madvise_purgeable = true;
    devinfo->has_caching_uapi =
       devinfo->platform < INTEL_PLATFORM_DG2_START && !devinfo->has_local_mem;
    if (devinfo->ver > 12 || intel_device_info_is_mtl_or_arl(devinfo))
@@ -628,7 +629,7 @@ bool intel_device_info_i915_get_info_from_fd(int fd, struct intel_device_info *d
       devinfo->has_userptr_probe = val;
    if (getparam(fd, I915_PARAM_HAS_CONTEXT_ISOLATION, &val))
       devinfo->has_context_isolation = val;
-   if (getparam(fd, getparam(fd, I915_PARAM_HAS_CONTEXT_ISOLATION, &val), &val))
+   if (getparam(fd, I915_PARAM_HAS_CONTEXT_FREQ_HINT, &val))
       devinfo->supports_low_latency_hint = val == 1;
 
    /* TODO: We might be able to reduce alignment to 4Kb on DG1. */

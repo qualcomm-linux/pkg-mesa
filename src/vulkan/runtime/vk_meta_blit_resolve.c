@@ -1,5 +1,6 @@
 /*
  * Copyright © 2022 Collabora Ltd
+ * Copyright © 2026 Arm Ltd
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -231,7 +232,7 @@ build_blit_shader(const struct vk_meta_blit_key *key)
 
    nir_def *out_coord_xy = nir_load_frag_coord(b);
    out_coord_xy = nir_trim_vector(b, out_coord_xy, 2);
-   nir_def *src_coord_xy = nir_ffma(b, out_coord_xy, xy_scale, xy_off);
+   nir_def *src_coord_xy = nir_ffma_weak(b, out_coord_xy, xy_scale, xy_off);
 
    nir_def *z_xform = load_struct_var(b, push, 1);
    nir_def *z_off = nir_channel(b, z_xform, 0);
@@ -240,7 +241,7 @@ build_blit_shader(const struct vk_meta_blit_key *key)
    nir_def *out_layer = nir_load_layer_id(b);
    /* Add 0.5 to get center-pixel sampling. */
    nir_def *out_coord_z = nir_fadd_imm(b, nir_u2f32(b, out_layer), 0.5);
-   nir_def *src_coord_z = nir_ffma(b, out_coord_z, z_scale, z_off);
+   nir_def *src_coord_z = nir_ffma_weak(b, out_coord_z, z_scale, z_off);
 
    /* We use center-pixel coordinates for the transform calculation but
     * texelFetch() will round the array index to the nearest integer.
@@ -1023,7 +1024,11 @@ vk_meta_resolve_attachment(struct vk_command_buffer *cmd,
       u_foreach_bit(v, view_mask) {
          region.srcSubresource.baseArrayLayer = src_view->base_array_layer + v;
          region.srcSubresource.layerCount = 1;
-         region.dstSubresource.baseArrayLayer = dst_view->base_array_layer + v;
+         uint32_t dst_layer = dst_view->base_array_layer + v;
+         if (dst_view->image->image_type == VK_IMAGE_TYPE_3D)
+            region.dstOffset.z = dst_layer;
+         else
+            region.dstSubresource.baseArrayLayer = dst_layer;
          region.dstSubresource.layerCount = 1;
 
          vk_meta_resolve_image(cmd, meta,
@@ -1034,7 +1039,10 @@ vk_meta_resolve_attachment(struct vk_command_buffer *cmd,
    } else {
       region.srcSubresource.baseArrayLayer = src_view->base_array_layer;
       region.srcSubresource.layerCount = layer_count;
-      region.dstSubresource.baseArrayLayer = dst_view->base_array_layer;
+      if (dst_view->image->image_type == VK_IMAGE_TYPE_3D)
+         region.dstOffset.z = dst_view->base_array_layer;
+      else
+         region.dstSubresource.baseArrayLayer = dst_view->base_array_layer;
       region.dstSubresource.layerCount = layer_count;
 
       vk_meta_resolve_image(cmd, meta,

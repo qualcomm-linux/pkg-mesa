@@ -503,6 +503,16 @@ _mesa_bufferobj_map_range(struct gl_context *ctx,
          transfer_flags &= ~PIPE_MAP_UNSYNCHRONIZED;
    }
 
+   /* Some games keep a large buffer, where they map the entire buffer with the
+    * GL_MAP_INVALIDATE_BUFFER_BIT or GL_MAP_INVALIDATE_RANGE_BIT (but specify
+    * the range as the whole buffer), and only write to a portion of the buffer
+    * each time - so each subsequent map/write will discard the data that was
+    * previously written. This option tells the driver to ignore
+    * invalidating the entire buffer and keep the existing data in the buffer.
+    */
+   if (unlikely(ctx->st_opts->ignore_map_invalidate_buffer))
+      transfer_flags &= ~PIPE_MAP_DISCARD_WHOLE_RESOURCE;
+
    if (ctx->Const.ForceMapBufferSynchronized)
       transfer_flags &= ~PIPE_MAP_UNSYNCHRONIZED;
 
@@ -1539,11 +1549,6 @@ _mesa_BindBuffer(GLenum target, GLuint buffer)
 {
    GET_CURRENT_CONTEXT(ctx);
 
-   if (MESA_VERBOSE & VERBOSE_API) {
-      _mesa_debug(ctx, "glBindBuffer(%s, %u)\n",
-                  _mesa_enum_to_string(target), buffer);
-   }
-
    struct gl_buffer_object **bindTarget = get_buffer_target(ctx, target, false);
    if (!bindTarget) {
       _mesa_error(ctx, GL_INVALID_ENUM, "glBindBufferARB(target %s)",
@@ -2007,12 +2012,8 @@ create_buffers(struct gl_context *ctx, GLsizei n, GLuint *buffers, bool dsa)
 static void
 create_buffers_err(struct gl_context *ctx, GLsizei n, GLuint *buffers, bool dsa)
 {
-   const char *func = dsa ? "glCreateBuffers" : "glGenBuffers";
-
-   if (MESA_VERBOSE & VERBOSE_API)
-      _mesa_debug(ctx, "%s(%d)\n", func, n);
-
    if (n < 0) {
+      const char *func = dsa ? "glCreateBuffers" : "glGenBuffers";
       _mesa_error(ctx, GL_INVALID_VALUE, "%s(n %d < 0)", func, n);
       return;
    }
@@ -2348,14 +2349,6 @@ buffer_data(struct gl_context *ctx, struct gl_buffer_object *bufObj,
             const char *func, bool no_error)
 {
    bool valid_usage;
-
-   if (MESA_VERBOSE & VERBOSE_API) {
-      _mesa_debug(ctx, "%s(%s, %ld, %p, %s)\n",
-                  func,
-                  _mesa_enum_to_string(target),
-                  (long int) size, data,
-                  _mesa_enum_to_string(usage));
-   }
 
    if (!no_error) {
       if (size < 0) {
@@ -4889,12 +4882,6 @@ bind_buffer_range(GLenum target, GLuint index, GLuint buffer, GLintptr offset,
    GET_CURRENT_CONTEXT(ctx);
    struct gl_buffer_object *bufObj;
 
-   if (MESA_VERBOSE & VERBOSE_API) {
-      _mesa_debug(ctx, "glBindBufferRange(%s, %u, %u, %lu, %lu)\n",
-                  _mesa_enum_to_string(target), index, buffer,
-                  (unsigned long) offset, (unsigned long) size);
-   }
-
    if (buffer == 0) {
       bufObj = NULL;
    } else {
@@ -4982,11 +4969,6 @@ _mesa_BindBufferBase(GLenum target, GLuint index, GLuint buffer)
    GET_CURRENT_CONTEXT(ctx);
    struct gl_buffer_object *bufObj;
 
-   if (MESA_VERBOSE & VERBOSE_API) {
-      _mesa_debug(ctx, "glBindBufferBase(%s, %u, %u)\n",
-                  _mesa_enum_to_string(target), index, buffer);
-   }
-
    if (buffer == 0) {
       bufObj = NULL;
    } else {
@@ -5050,12 +5032,6 @@ _mesa_BindBuffersRange(GLenum target, GLuint first, GLsizei count,
 {
    GET_CURRENT_CONTEXT(ctx);
 
-   if (MESA_VERBOSE & VERBOSE_API) {
-      _mesa_debug(ctx, "glBindBuffersRange(%s, %u, %d, %p, %p, %p)\n",
-                  _mesa_enum_to_string(target), first, count,
-                  buffers, offsets, sizes);
-   }
-
    switch (target) {
    case GL_TRANSFORM_FEEDBACK_BUFFER:
       bind_xfb_buffers(ctx, first, count, buffers, true, offsets, sizes,
@@ -5085,11 +5061,6 @@ _mesa_BindBuffersBase(GLenum target, GLuint first, GLsizei count,
                       const GLuint *buffers)
 {
    GET_CURRENT_CONTEXT(ctx);
-
-   if (MESA_VERBOSE & VERBOSE_API) {
-      _mesa_debug(ctx, "glBindBuffersBase(%s, %u, %d, %p)\n",
-                  _mesa_enum_to_string(target), first, count, buffers);
-   }
 
    switch (target) {
    case GL_TRANSFORM_FEEDBACK_BUFFER:

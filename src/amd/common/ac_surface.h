@@ -8,7 +8,7 @@
 #define AC_SURFACE_H
 
 #include "amd_family.h"
-#include "util/format/u_format.h"
+#include "util/format/u_formats.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -558,6 +558,9 @@ struct ac_surface_copy_region {
 
    uint64_t mem_row_pitch;
    uint64_t mem_slice_pitch;
+
+   bool is_stencil_only;
+   bool memcpy;
 };
 
 bool ac_surface_copy_mem_to_surface(struct ac_addrlib *addrlib, const struct radeon_info *info,
@@ -576,6 +579,9 @@ bool ac_surface_supports_dcc_image_stores(enum amd_gfx_level gfx_level,
 
 void ac_compute_surface_modifier(const struct radeon_info *info, struct radeon_surf *surf,
                                  unsigned samples);
+
+bool ac_surface_is_meta_pipe_misaligned(const struct radeon_info *info, unsigned bpe,
+                                        unsigned num_samples, unsigned num_layers, bool is_depth);
 
 #ifdef __cplusplus
 }

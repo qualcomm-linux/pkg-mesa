@@ -1522,6 +1522,8 @@ out:
 
 err_vm_alloc:
    vma_free(bufmgr, bo->address, bo->size);
+   /* clear bo->address to prevent double free in bo_close() */
+   bo->address = 0;
 err_free:
    bo_free(bo);
    simple_mtx_unlock(&bufmgr->lock);
@@ -2034,7 +2036,7 @@ iris_bo_import_dmabuf(struct iris_bufmgr *bufmgr, int prime_fd,
    } else if (modifier == I915_FORMAT_MOD_4_TILED_LNL_CCS) {
       bo->real.heap = IRIS_HEAP_SYSTEM_MEMORY_UNCACHED_COMPRESSED_SCANOUT;
    }  else {
-      assert(bufmgr->devinfo.ver <= 20 || !isl_drm_modifier_has_aux(modifier));
+      assert(bufmgr->devinfo.ver < 20 || !isl_drm_modifier_has_aux(modifier));
    }
 
    if (INTEL_DEBUG(DEBUG_CAPTURE_ALL))

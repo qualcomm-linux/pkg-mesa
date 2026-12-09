@@ -40,7 +40,6 @@
 #include "frontend/api.h"
 #include "frontend/opencl_interop.h"
 #include "util/u_thread.h"
-#include "postprocess/filters.h"
 #include "kopper_interface.h"
 
 struct dri_context;
@@ -90,9 +89,6 @@ struct dri_screen
    bool has_multibuffer;
 
    struct st_config_options options;
-
-   /* Which postprocessing filters are enabled. */
-   unsigned pp_enabled[PP_FILTERS];
 
    /* drm */
    int fd;
@@ -156,6 +152,9 @@ struct dri_image {
 
    struct dri_screen *screen;
 };
+
+PUBLIC void
+driDestroyConfigs(const struct dri_config **configs);
 
 void
 dri_fill_st_visual(struct st_visual *stvis,

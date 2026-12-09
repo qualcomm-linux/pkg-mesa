@@ -1050,6 +1050,9 @@ iris_resource_configure_aux(struct iris_screen *screen,
       if (isl_surf_usage_is_stencil(res->surf.usage)) {
          assert(!res->mod_info);
          res->aux.usage = ISL_AUX_USAGE_STC_CCS;
+      } else if (isl_surf_usage_is_depth(res->surf.usage)) {
+         assert(!res->mod_info);
+         res->aux.usage = ISL_AUX_USAGE_ZCS;
       } else if (res->mod_info && res->mod_info->supports_media_compression) {
          res->aux.usage = ISL_AUX_USAGE_MC;
       } else if (want_ccs_e_for_format(devinfo, res->surf.format)) {
@@ -2047,7 +2050,7 @@ iris_replace_buffer_storage(struct pipe_context *ctx,
                             struct pipe_resource *p_dst,
                             struct pipe_resource *p_src,
                             unsigned num_rebinds,
-                            uint32_t rebind_mask,
+                            uint64_t rebind_mask,
                             uint32_t delete_buffer_id)
 {
    struct iris_screen *screen = (void *) ctx->screen;

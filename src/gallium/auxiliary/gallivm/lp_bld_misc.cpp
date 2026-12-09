@@ -317,7 +317,7 @@ void
 lp_build_fill_mattrs(std::vector<std::string> &MAttrs)
 {
 
-#if DETECT_ARCH_ARM
+#if DETECT_ARCH_ARM || DETECT_ARCH_AARCH64
    /* llvm-3.3+ implements sys::getHostCPUFeatures for Arm,
     * which allows us to enable/disable code generation based
     * on the results of cpuid on these architectures.
@@ -331,7 +331,7 @@ lp_build_fill_mattrs(std::vector<std::string> &MAttrs)
       llvm::sys::getHostCPUFeatures(features);
    #endif
 
-   for (llvm::StringMapIterator<bool> f = features.begin();
+   for (auto f = features.begin();
         f != features.end();
         ++f) {
       MAttrs.push_back(((*f).second ? "+" : "-") + (*f).first().str());
@@ -377,8 +377,10 @@ lp_build_fill_mattrs(std::vector<std::string> &MAttrs)
    MAttrs.push_back(util_get_cpu_caps()->has_avx512dq ? "+avx512dq"  : "-avx512dq");
    MAttrs.push_back(util_get_cpu_caps()->has_avx512vl ? "+avx512vl"  : "-avx512vl");
    MAttrs.push_back(util_get_cpu_caps()->has_avx512vbmi ? "+avx512vbmi"  : "-avx512vbmi");
+   /* turn off APX for now */
+   MAttrs.push_back("-ppx");
 #endif
-#if DETECT_ARCH_ARM
+#if DETECT_ARCH_ARM || DETECT_ARCH_AARCH64
    if (!util_get_cpu_caps()->has_neon) {
       MAttrs.push_back("-neon");
       MAttrs.push_back("-crypto");
@@ -418,7 +420,7 @@ lp_build_fill_mattrs(std::vector<std::string> &MAttrs)
    MAttrs.push_back(util_get_cpu_caps()->has_rv_v ? "+v" : "-v");
    MAttrs.push_back(util_get_cpu_caps()->has_rv_zba ? "+zba" : "-zba");
    MAttrs.push_back(util_get_cpu_caps()->has_rv_zbb ? "+zbb" : "-zbb");
-   MAttrs.push_back(util_get_cpu_caps()->has_rv_zbs ? "+zbb" : "-zbs");
+   MAttrs.push_back(util_get_cpu_caps()->has_rv_zbs ? "+zbs" : "-zbs");
 #endif
 
 #if DETECT_ARCH_LOONGARCH64 == 1
@@ -518,6 +520,37 @@ lp_build_create_jit_compiler_for_module(LLVMExecutionEngineRef *OutJIT,
     LLVMSetTarget(M, "aarch64-pc-win32-elf");
 #  else
 #    error Unsupported architecture for MCJIT on Windows.
+#  endif
+#endif
+
+#if DETECT_OS_APPLE
+    /*
+     * Apple systems frequently cross-compile and have fat binaries with
+     * multiple archs. Initialize all possible targets, then select desired target.
+     * Override default set by <llvm/Config/llvm-config.h>
+     */
+
+   llvm::InitializeAllTargets();
+   llvm::InitializeAllTargetMCs();
+   llvm::InitializeAllAsmPrinters();
+   llvm::InitializeAllDisassemblers();
+
+#  if DETECT_ARCH_X86_64
+    LLVMSetTarget(M, "x86_64-apple-darwin");
+#  elif DETECT_ARCH_X86
+    LLVMSetTarget(M, "i686-apple-darwin");
+#  elif DETECT_ARCH_AARCH64
+
+#   if defined(__arm64e__)
+      LLVMSetTarget(M, "arm64e-apple-darwin");
+#   elif defined(__arm64__) && defined(__ILP32__)
+      LLVMSetTarget(M, "arm64_32-apple-watchos");
+#   else
+      LLVMSetTarget(M, "arm64-apple-darwin");
+#   endif
+
+#  else
+#    error Unsupported architecture for MCJIT on Apple.
 #  endif
 #endif
 

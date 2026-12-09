@@ -221,6 +221,8 @@ struct tc_unflushed_batch_token;
  * - it's conformant
  * - doesn't cause any known issues
  * - massively improves performance
+ *
+ * update 2026: chromium svg rendering requires this due to skia bugs
  */
 #define TC_RESOLVE_STRICT 0
 
@@ -289,31 +291,39 @@ enum tc_binding_type {
    TC_BINDING_UBO_TCS,
    TC_BINDING_UBO_TES,
    TC_BINDING_UBO_CS,
+   TC_BINDING_UBO_TASK,
+   TC_BINDING_UBO_MESH,
    TC_BINDING_SAMPLERVIEW_VS,
    TC_BINDING_SAMPLERVIEW_FS,
    TC_BINDING_SAMPLERVIEW_GS,
    TC_BINDING_SAMPLERVIEW_TCS,
    TC_BINDING_SAMPLERVIEW_TES,
    TC_BINDING_SAMPLERVIEW_CS,
+   TC_BINDING_SAMPLERVIEW_TASK,
+   TC_BINDING_SAMPLERVIEW_MESH,
    TC_BINDING_SSBO_VS,
    TC_BINDING_SSBO_FS,
    TC_BINDING_SSBO_GS,
    TC_BINDING_SSBO_TCS,
    TC_BINDING_SSBO_TES,
    TC_BINDING_SSBO_CS,
+   TC_BINDING_SSBO_TASK,
+   TC_BINDING_SSBO_MESH,
    TC_BINDING_IMAGE_VS,
    TC_BINDING_IMAGE_FS,
    TC_BINDING_IMAGE_GS,
    TC_BINDING_IMAGE_TCS,
    TC_BINDING_IMAGE_TES,
    TC_BINDING_IMAGE_CS,
+   TC_BINDING_IMAGE_TASK,
+   TC_BINDING_IMAGE_MESH,
 };
 
 typedef void (*tc_replace_buffer_storage_func)(struct pipe_context *ctx,
                                                struct pipe_resource *dst,
                                                struct pipe_resource *src,
                                                unsigned minimum_num_rebinds,
-                                               uint32_t rebind_mask,
+                                               uint64_t rebind_mask,
                                                uint32_t delete_buffer_id);
 typedef struct pipe_fence_handle *(*tc_create_fence_func)(struct pipe_context *ctx,
                                                           struct tc_unflushed_batch_token *token);
@@ -475,6 +485,14 @@ struct tc_renderpass_info {
       /* zsbuf fb info is in data8[3] & BITFIELD_MASK(4) */
       uint8_t data8[8];
    };
+   struct {
+      uint16_t x;
+      uint16_t y;
+      uint16_t z;
+      uint16_t width;
+      uint16_t height;
+      uint16_t depth;
+   } resolve_geometry;
    /* only valid if has_resolve is true and the resolve member of pipe_framebuffer_state is NULL */
    struct pipe_resource *resolve[2]; //[color, depth]
 };

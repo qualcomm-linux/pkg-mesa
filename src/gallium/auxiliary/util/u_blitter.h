@@ -72,11 +72,13 @@ struct blitter_context
     *
     * \param type   Semantics of the attributes "attrib".
     *               If type is UTIL_BLITTER_ATTRIB_NONE, ignore them.
-    *               If type is UTIL_BLITTER_ATTRIB_TEXCOORD_XY or
-    *               UTIL_BLITTER_ATTRIB_TEXCOORD_XYZW, attrib stores the
-    *               2-component or 4-component texture coordinates of the
-    *               rectangle, and should go to the GENERIC0 varying slot of a
-    *               fragment shader.
+    *               If type is UTIL_BLITTER_ATTRIB_COLOR, the attributes
+    *               make up a constant RGBA color, and should go
+    *               to the GENERIC0 varying slot of a fragment shader.
+    *               If type is UTIL_BLITTER_ATTRIB_TEXCOORD, {a1, a2} and
+    *               {a3, a4} specify top-left and bottom-right texture
+    *               coordinates of the rectangle, respectively, and should go
+    *               to the GENERIC0 varying slot of a fragment shader.
     *
     * \param attrib See type.
     *
@@ -112,7 +114,6 @@ struct blitter_context
    struct pipe_stencil_ref saved_stencil_ref;     /**< stencil ref */
    struct pipe_viewport_state saved_viewport;
    struct pipe_scissor_state saved_scissor;
-   bool skip_viewport_restore;
    bool is_sample_mask_saved;
    unsigned saved_sample_mask;
    unsigned saved_min_samples;

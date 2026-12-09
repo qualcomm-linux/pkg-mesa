@@ -1016,7 +1016,7 @@ static void compute_swapchain_display(struct swapchain_data *data)
          ImGui::PlotHistogram(hash, get_time_stat, data,
                               ARRAY_SIZE(data->frames_stats), 0,
                               NULL, min_time, max_time,
-                              ImVec2(ImGui::GetContentRegionAvailWidth(), 30));
+                              ImVec2(ImGui::GetContentRegionAvail().x, 30));
          ImGui::Text("%s: %.3fms [%.3f, %.3f]", overlay_param_names[s],
                      get_time_stat(data, ARRAY_SIZE(data->frames_stats) - 1),
                      min_time, max_time);
@@ -1026,7 +1026,7 @@ static void compute_swapchain_display(struct swapchain_data *data)
                               NULL,
                               data->stats_min.stats[s],
                               data->stats_max.stats[s],
-                              ImVec2(ImGui::GetContentRegionAvailWidth(), 30));
+                              ImVec2(ImGui::GetContentRegionAvail().x, 30));
          ImGui::Text("%s: %.0f [%" PRIu64 ", %" PRIu64 "]", overlay_param_names[s],
                      get_stat(data, ARRAY_SIZE(data->frames_stats) - 1),
                      data->stats_min.stats[s], data->stats_max.stats[s]);
@@ -1202,6 +1202,13 @@ static struct overlay_draw *render_swapchain_display(struct swapchain_data *data
 
    struct device_data *device_data = data->device;
    struct overlay_draw *draw = get_overlay_draw(data);
+
+   /* Draw on the present queue if the command pool family allows it. The
+    * application may submit to other queues from other threads.
+    */
+   struct queue_data *draw_queue =
+      present_queue->family_index == device_data->graphic_queue->family_index ?
+      present_queue : device_data->graphic_queue;
 
    device_data->vtable.ResetCommandBuffer(draw->command_buffer, 0);
 
@@ -1398,7 +1405,7 @@ static struct overlay_draw *render_swapchain_display(struct swapchain_data *data
     * vkQueuePresent, insert our own cross engine synchronization
     * semaphore.
     */
-   if (n_wait_semaphores == 0 && device_data->graphic_queue->queue != present_queue->queue) {
+   if (n_wait_semaphores == 0 && draw_queue->queue != present_queue->queue) {
       VkPipelineStageFlags stages_wait = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
       VkSubmitInfo submit_info = {};
       submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1419,7 +1426,7 @@ static struct overlay_draw *render_swapchain_display(struct swapchain_data *data
       submit_info.signalSemaphoreCount = 1;
       submit_info.pSignalSemaphores = &draw->semaphore;
 
-      device_data->vtable.QueueSubmit(device_data->graphic_queue->queue, 1, &submit_info, draw->fence);
+      device_data->vtable.QueueSubmit(draw_queue->queue, 1, &submit_info, draw->fence);
    } else {
       VkPipelineStageFlags *stages_wait = (VkPipelineStageFlags*) malloc(sizeof(VkPipelineStageFlags) * n_wait_semaphores);
       for (unsigned i = 0; i < n_wait_semaphores; i++)
@@ -1438,7 +1445,7 @@ static struct overlay_draw *render_swapchain_display(struct swapchain_data *data
       submit_info.signalSemaphoreCount = 1;
       submit_info.pSignalSemaphores = &draw->semaphore;
 
-      device_data->vtable.QueueSubmit(device_data->graphic_queue->queue, 1, &submit_info, draw->fence);
+      device_data->vtable.QueueSubmit(draw_queue->queue, 1, &submit_info, draw->fence);
 
       free(stages_wait);
    }
@@ -1560,15 +1567,15 @@ static void setup_swapchain_data_pipeline(struct swapchain_data *data)
    attribute_desc[0].location = 0;
    attribute_desc[0].binding = binding_desc[0].binding;
    attribute_desc[0].format = VK_FORMAT_R32G32_SFLOAT;
-   attribute_desc[0].offset = IM_OFFSETOF(ImDrawVert, pos);
+   attribute_desc[0].offset = offsetof(ImDrawVert, pos);
    attribute_desc[1].location = 1;
    attribute_desc[1].binding = binding_desc[0].binding;
    attribute_desc[1].format = VK_FORMAT_R32G32_SFLOAT;
-   attribute_desc[1].offset = IM_OFFSETOF(ImDrawVert, uv);
+   attribute_desc[1].offset = offsetof(ImDrawVert, uv);
    attribute_desc[2].location = 2;
    attribute_desc[2].binding = binding_desc[0].binding;
    attribute_desc[2].format = VK_FORMAT_R8G8B8A8_UNORM;
-   attribute_desc[2].offset = IM_OFFSETOF(ImDrawVert, col);
+   attribute_desc[2].offset = offsetof(ImDrawVert, col);
 
    VkPipelineVertexInputStateCreateInfo vertex_info = {};
    vertex_info.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;

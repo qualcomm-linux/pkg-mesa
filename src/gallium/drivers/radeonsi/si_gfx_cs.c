@@ -5,12 +5,14 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "gfx/si_gfx.h"
 #include "si_build_pm4.h"
 #include "si_pipe.h"
 #include "sid.h"
 #include "util/os_time.h"
 #include "util/u_log.h"
 #include "util/u_upload_mgr.h"
+#include "ac_cmdbuf_cp.h"
 #include "ac_debug.h"
 #include "si_utrace.h"
 
@@ -112,7 +114,7 @@ void si_flush_gfx_cs(struct si_context *ctx, unsigned flags, struct pipe_fence_h
    /* Drop this flush if it's a no-op. */
    if (!radeon_emitted(cs, ctx->initial_gfx_cs_size) &&
        (!wait_flags || !ctx->gfx_last_ib_is_busy) &&
-       !(flags & RADEON_FLUSH_TOGGLE_SECURE_SUBMISSION)) {
+       !(flags & (RADEON_FLUSH_TOGGLE_SECURE_SUBMISSION | RADEON_FLUSH_FORCE))) {
       tc_driver_internal_flush_notify(ctx->tc);
       return;
    }
@@ -158,7 +160,7 @@ void si_flush_gfx_cs(struct si_context *ctx, unsigned flags, struct pipe_fence_h
    /* If we use s_sendmsg to set tess factors to all 0 or all 1 instead of writing to the tess
     * factor buffer, we need this at the end of command buffers:
     */
-   if ((ctx->gfx_level == GFX11 || ctx->gfx_level == GFX11_5) && ctx->has_tessellation) {
+   if ((ctx->gfx_level >= GFX11 && ctx->gfx_level < GFX12) && ctx->has_tessellation) {
       radeon_begin(cs);
       radeon_event_write(V_028A90_SQ_NON_EVENT);
       radeon_end();
@@ -196,6 +198,9 @@ void si_flush_gfx_cs(struct si_context *ctx, unsigned flags, struct pipe_fence_h
       start_ts = si_ds_begin_submit(&ctx->ds_queue);
       submission_id = ctx->ds_queue.submission_id;
    }
+
+   if (unlikely(ctx->sqtt))
+      si_sqtt_describe_flush(ctx);
 
    /* Flush the CS. */
    ws->cs_flush(cs, flags, &ctx->last_gfx_fence);
@@ -362,18 +367,20 @@ void si_begin_new_gfx_cs(struct si_context *ctx, bool first_cs)
     * users (e.g. BO evictions and SDMA/UVD/VCE IBs) can modify our
     * buffers.
     *
-    * Gfx10+ automatically invalidates I$, SMEM$, VMEM$, and GL1$ at the beginning of IBs,
-    * so we only need to flush the GL2 cache.
+    * Gfx10+ is supposed to invalidate I$, SMEM$, VMEM$, and GL1$ at the beginning of IBs
+    * automatically, but stale descriptors and constants are still read after IB starts on
+    * gfx10.3 and gfx12 (see !44189, !44933, #15812), so invalidate them here on all gfx
+    * levels, along with GL2.
     *
     * Note that the cache flush done by the kernel at the end of GFX IBs
     * isn't useful here, because that flush can finish after the following
     * IB starts drawing.
     *
     * TODO: Do we also need to invalidate CB & DB caches?
+    * TODO: figure out why the automatic invalidation isn't enough on gfx10+
     */
-   new_barrier_flags = SI_BARRIER_INV_L2;
-   if (ctx->gfx_level < GFX10)
-      new_barrier_flags |= SI_BARRIER_INV_ICACHE | SI_BARRIER_INV_SMEM | SI_BARRIER_INV_VMEM;
+   new_barrier_flags = SI_BARRIER_INV_L2 | SI_BARRIER_INV_ICACHE | SI_BARRIER_INV_SMEM |
+                       SI_BARRIER_INV_VMEM;
 
    /* Disable pipeline stats if there are no active queries. */
    if (ctx->num_hw_pipestat_streamout_queries)
@@ -433,6 +440,9 @@ void si_begin_new_gfx_cs(struct si_context *ctx, bool first_cs)
       ctx->initial_gfx_cs_size = ctx->gfx_cs.current.cdw;
       return;
    }
+
+   if (unlikely(ctx->sqtt))
+      si_sqtt_describe_begin(ctx, &ctx->gfx_cs);
 
    if (ctx->has_tessellation) {
       radeon_add_to_buffer_list(ctx, &ctx->gfx_cs,

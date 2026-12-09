@@ -197,9 +197,9 @@ group_loads(nir_instr *first, nir_instr *last, instr_info *infos)
 
       if (def) {
          nir_foreach_use(use, def) {
-            if (nir_src_parent_instr(use)->block == instr->block &&
-                infos[nir_src_parent_instr(use)->index].instr_index <=
-                infos[last->index].instr_index) {
+            if (nir_src_use_instr(use)->block == instr->block &&
+                infos[nir_src_use_instr(use)->index].instr_index <=
+                   infos[last->index].instr_index) {
                all_uses_after_last = false;
                break;
             }
@@ -395,6 +395,10 @@ process_block(nir_block *block, nir_load_grouping grouping,
    nir_foreach_instr(instr, block) {
       if (is_grouped_load(instr)) {
          unsigned indirections = get_num_indirections(instr, infos);
+
+         /* Give up if there are too many indirections. */
+         if (indirections >= ARRAY_SIZE(num_inst_per_level))
+            return;
 
          num_inst_per_level[indirections]++;
          infos[instr->index].indirection_level = indirections;

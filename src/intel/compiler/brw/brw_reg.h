@@ -11,9 +11,6 @@
  * This file defines struct brw_reg, which is our representation for EU
  * registers.  They're not a hardware specific format, just an abstraction
  * that intends to capture the full flexibility of the hardware registers.
- *
- * The brw_eu_emit.c layer's brw_set_dest/brw_set_src[01] functions encode
- * the abstract brw_reg type into the actual hardware instruction encoding.
  */
 
 #pragma once
@@ -1460,6 +1457,15 @@ regions_overlap(const brw_reg &r, unsigned dr, const brw_reg &s, unsigned ds)
    if (r.file == VGRF) {
       return r.nr == s.nr &&
              !(r.offset + dr <= s.offset || s.offset + ds <= r.offset);
+   } else if (r.is_accumulator() || s.is_accumulator()) {
+      /* Prevent false positives with other ARFs. */
+      if (!r.is_accumulator() || !s.is_accumulator())
+         return false;
+
+      unsigned r_base = ((r.nr - BRW_ARF_ACCUMULATOR) * REG_SIZE) + r.subnr;
+      unsigned s_base = ((s.nr - BRW_ARF_ACCUMULATOR) * REG_SIZE) + s.subnr;
+
+      return !(r_base + dr <= s_base || s_base + ds <= r_base);
    } else {
       return !(reg_offset(r) + dr <= reg_offset(s) ||
                reg_offset(s) + ds <= reg_offset(r));

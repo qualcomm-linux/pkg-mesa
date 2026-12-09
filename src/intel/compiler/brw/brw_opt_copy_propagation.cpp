@@ -1206,22 +1206,11 @@ try_constant_propagate_value(const intel_device_info *devinfo,
    case BRW_OPCODE_CSEL:
       assert(inst->conditional_mod != BRW_CONDITIONAL_NONE);
 
-      if (arg == 0 &&
-          inst->src[1].file != IMM &&
-          (!brw_type_is_float(inst->src[1].type) ||
-           inst->conditional_mod == BRW_CONDITIONAL_NZ ||
-           inst->conditional_mod == BRW_CONDITIONAL_Z)) {
-         /* Only EQ and NE are commutative due to NaN issues. */
-         inst->src[0] = inst->src[1];
-         inst->src[1] = val;
-         inst->conditional_mod = brw_negate_cmod(inst->conditional_mod);
-      } else {
-         /* While CSEL is a 3-source instruction, the last source should never
-          * be a constant.  We'll support that, but should it ever happen, we
-          * should add support to the constant folding pass.
-          */
-         inst->src[arg] = val;
-      }
+      /* While CSEL is a 3-source instruction, the last source should never be
+       * a constant.  We'll support that, but should it ever happen, we should
+       * add support to the constant folding pass.
+       */
+      inst->src[arg] = val;
 
       progress = true;
       break;
@@ -1338,7 +1327,7 @@ swap_srcs(brw_inst *inst, unsigned a, unsigned b)
 }
 
 static void
-commute_immediates(brw_inst *inst)
+commute_immediates(const struct intel_device_info *devinfo, brw_inst *inst)
 {
    /* ADD3 can have the immediate as src0 or src2. Using one or the other
     * consistently makes assembly dumps more readable, so we arbitrarily
@@ -1375,6 +1364,17 @@ commute_immediates(brw_inst *inst)
    if (inst->opcode == BRW_OPCODE_MAD) {
       if (inst->src[1].file == IMM && inst->src[2].file != IMM)
          swap_srcs(inst, 1, 2);
+   }
+
+   if (inst->opcode == BRW_OPCODE_CSEL) {
+      if (inst->src[1].file == IMM && inst->src[0].file != IMM &&
+          (!brw_type_is_float(inst->src[1].type) ||
+           inst->conditional_mod == BRW_CONDITIONAL_NZ ||
+           inst->conditional_mod == BRW_CONDITIONAL_Z)) {
+         /* Only EQ and NE are commutative due to NaN issues. */
+         swap_srcs(inst, 0, 1);
+         inst->conditional_mod = brw_negate_cmod(inst->conditional_mod);
+      }
    }
 
    /* If only one of the sources of a 2-source, commutative instruction (e.g.,
@@ -1430,7 +1430,7 @@ opt_copy_propagation_local(brw_shader &s, linear_ctx *lin_ctx,
       }
 
       if (constant_progress) {
-         commute_immediates(inst);
+         commute_immediates(s.devinfo, inst);
          brw_opt_constant_fold_instruction(s, inst);
          progress = true;
       }
@@ -1779,26 +1779,6 @@ try_copy_propagate_def(brw_shader &s,
       inst->src[arg].stride *= val.stride;
    }
 
-   /* Handle NoMask cases where the def replicates a small scalar to a number
-    * of channels, but the use is a lower SIMD width but larger type, so each
-    * invocation reads multiple channels worth of data, e.g.
-    *
-    *    mov(16) vgrf1:UW, u0<0>:UW NoMask
-    *    mov(8)  vgrf2:UD, vgrf1:UD NoMask group0
-    *
-    * In this case, we should just use the scalar's type.
-    */
-   if (val.stride == 0 &&
-       inst->opcode == BRW_OPCODE_MOV &&
-       inst->force_writemask_all && def->force_writemask_all &&
-       inst->exec_size < def->exec_size &&
-       (inst->exec_size * brw_type_size_bytes(inst->src[arg].type) ==
-        def->exec_size * brw_type_size_bytes(val.type))) {
-      inst->src[arg].type = val.type;
-      inst->dst.type = val.type;
-      inst->exec_size = def->exec_size;
-   }
-
    if (has_source_modifiers && !is_logic_op(inst->opcode)) {
       if (def->dst.type != inst->src[arg].type) {
          /* We are propagating source modifiers from a MOV with a different
@@ -1983,7 +1963,7 @@ brw_opt_copy_propagation_defs(brw_shader &s)
       }
 
       if (constant_progress) {
-         commute_immediates(inst);
+         commute_immediates(s.devinfo, inst);
          brw_opt_constant_fold_instruction(s, inst);
       }
    }

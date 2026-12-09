@@ -36,6 +36,7 @@
  */
 
 #include "si_pipe.h"
+#include "gfx/si_gfx.h"
 #include "si_build_pm4.h"
 #include "sid.h"
 #include "util/format/u_format.h"
@@ -993,6 +994,7 @@ static void si_init_buffer_resources(struct si_context *sctx,
             PIPE_SWIZZLE_W,
          },
       .gfx10_oob_select = V_008F0C_OOB_SELECT_RAW,
+      .has_desc_resource_level = sctx->screen->info.compiler_info.has_desc_resource_level,
    };
 
    /* Initialize buffer descriptors, so that we don't have to do it at bind time. */
@@ -1131,7 +1133,7 @@ static void si_set_constant_buffer(struct si_context *sctx, struct si_buffer_res
    }
 
    sctx->descriptors_dirty |= 1u << descriptors_idx;
-   if (descriptors_idx < SI_DESCS_FIRST_COMPUTE)
+   if (!si_descriptors_idx_is_compute(descriptors_idx))
       si_mark_atom_dirty(sctx, &sctx->atoms.s.gfx_shader_pointers);
 }
 
@@ -1260,7 +1262,7 @@ static void si_set_shader_buffer(struct si_context *sctx, struct si_buffer_resou
       buffers->enabled_mask &= ~(1llu << slot);
       buffers->writable_mask &= ~(1llu << slot);
       sctx->descriptors_dirty |= 1u << descriptors_idx;
-      if (descriptors_idx < SI_DESCS_FIRST_COMPUTE)
+      if (!si_descriptors_idx_is_compute(descriptors_idx))
          si_mark_atom_dirty(sctx, &sctx->atoms.s.gfx_shader_pointers);
       return;
    }
@@ -1286,7 +1288,7 @@ static void si_set_shader_buffer(struct si_context *sctx, struct si_buffer_resou
 
    buffers->enabled_mask |= 1llu << slot;
    sctx->descriptors_dirty |= 1lu << descriptors_idx;
-   if (descriptors_idx < SI_DESCS_FIRST_COMPUTE)
+   if (!si_descriptors_idx_is_compute(descriptors_idx))
       si_mark_atom_dirty(sctx, &sctx->atoms.s.gfx_shader_pointers);
 
    util_range_add(&buf->b.b, &buf->valid_buffer_range, sbuffer->buffer_offset,
@@ -1440,6 +1442,7 @@ void si_set_ring_buffer(struct si_context *sctx, uint slot, struct pipe_resource
          .stride = stride,
          .swizzle_enable = swizzle_enable,
          .gfx10_oob_select = V_008F0C_OOB_SELECT_DISABLED,
+         .has_desc_resource_level = sctx->screen->info.compiler_info.has_desc_resource_level,
          .index_stride = index_stride,
          .element_size = element_size,
          .add_tid = add_tid,
@@ -1557,7 +1560,7 @@ static bool si_reset_buffer_resources(struct si_context *sctx, struct si_buffer_
       if (buffer && (!buf || buffer == buf)) {
          si_set_buf_desc_address(si_resource(buffer), buffers->offsets[i], descs->list + i * 4);
          sctx->descriptors_dirty |= 1u << descriptors_idx;
-         if (descriptors_idx < SI_DESCS_FIRST_COMPUTE)
+         if (!si_descriptors_idx_is_compute(descriptors_idx))
             si_mark_atom_dirty(sctx, &sctx->atoms.s.gfx_shader_pointers);
 
          radeon_add_to_buffer_list(sctx, &sctx->gfx_cs, si_resource(buffer),
@@ -1713,7 +1716,7 @@ void si_rebind_buffer(struct si_context *sctx, struct pipe_resource *buf)
 
    /* Shader images */
    if (!buffer || buffer->bind_history & SI_BIND_IMAGE_BUFFER_ALL) {
-      unsigned mask = buffer ? (buffer->bind_history & SI_BIND_IMAGE_BUFFER_SHIFT) >>
+      unsigned mask = buffer ? (buffer->bind_history & SI_BIND_IMAGE_BUFFER_ALL) >>
                                SI_BIND_IMAGE_BUFFER_SHIFT : BITFIELD_MASK(SI_NUM_SHADERS);
       u_foreach_bit(shader, mask) {
          struct si_images *images = &sctx->images[shader];
@@ -1853,7 +1856,6 @@ static void si_upload_bindless_descriptors(struct si_context *sctx)
       (*img_handle)->desc_dirty = false;
    }
 
-   assert(sctx->dirty_atoms & si_get_atom_bit(sctx, &sctx->atoms.s.barrier));
    /* Invalidate scalar L0 because the cache doesn't know that L2 changed. */
    sctx->barrier_flags |= SI_BARRIER_INV_SMEM;
 
@@ -2655,7 +2657,11 @@ static void si_make_texture_handle_resident(struct pipe_context *ctx, uint64_t h
          struct si_texture *tex = (struct si_texture *)sview->base.texture;
 
          if (sctx->gfx_level < GFX12) {
-            if (depth_needs_decompression(tex, sview->is_stencil_sampler)) {
+            /* Unlike bound samplers, resident handles aren't updated when the texture is
+             * rendered to later, so always check depth textures for decompression. It does
+             * nothing while the texture isn't dirty.
+             */
+            if (tex->db_compatible) {
                util_dynarray_append(&sctx->resident_tex_needs_depth_decompress,
                                     tex_handle);
             }
@@ -3166,7 +3172,7 @@ void si_set_active_descriptors(struct si_context *sctx, unsigned desc_idx, uint6
    if (first < desc->first_active_slot ||
        first + count > desc->first_active_slot + desc->num_active_slots) {
       sctx->descriptors_dirty |= 1u << desc_idx;
-      if (desc_idx < SI_DESCS_FIRST_COMPUTE)
+      if (!si_descriptors_idx_is_compute(desc_idx))
          si_mark_atom_dirty(sctx, &sctx->atoms.s.gfx_shader_pointers);
    }
 

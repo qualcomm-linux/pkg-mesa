@@ -101,6 +101,10 @@ void v3d_job_add_bo(struct v3d_job *job, struct v3d_bo *bo);
 #define V3D_JOB_MAX_SCISSORS 16
 #define V3D_JOB_MAX_BO_HANDLE_COUNT 2048
 #define V3D_JOB_MAX_BO_REFERENCED_SIZE (768 * 1024 * 1024)
+/* Keeps the amount of queued GPU work in the range where the kernel does not
+ * reset. Less than 500ms of work in a tile.
+ */
+#define V3D_JOB_MAX_DRAW_CALLS_QUEUED 16384
 
 enum v3d_sampler_state_variant {
         V3D_SAMPLER_STATE_BORDER_0000,
@@ -113,8 +117,8 @@ enum v3d_sampler_state_variant {
         V3D_SAMPLER_STATE_F16_BGRA_UNORM,
         V3D_SAMPLER_STATE_F16_BGRA_SNORM,
         V3D_SAMPLER_STATE_F16_A,
-        V3D_SAMPLER_STATE_F16_A_SNORM,
         V3D_SAMPLER_STATE_F16_A_UNORM,
+        V3D_SAMPLER_STATE_F16_A_SNORM,
         V3D_SAMPLER_STATE_F16_LA,
         V3D_SAMPLER_STATE_F16_LA_UNORM,
         V3D_SAMPLER_STATE_F16_LA_SNORM,
@@ -811,6 +815,9 @@ v3d_transform_feedback_enabled(struct v3d_context *v3d)
 }
 
 void v3d_set_shader_uniform_dirty_flags(struct v3d_compiled_shader *shader);
+void v3d_upload_shader_code(struct v3d_context *v3d,
+                            struct v3d_compiled_shader *shader,
+                            const uint64_t *qpu_insts, uint32_t qpu_size);
 struct v3d_cl_reloc v3d_write_uniforms(struct v3d_context *v3d,
                                        struct v3d_job *job,
                                        struct v3d_compiled_shader *shader,

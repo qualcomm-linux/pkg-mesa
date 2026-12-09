@@ -738,7 +738,7 @@ etna_try_rs_blit(struct pipe_context *pctx,
    }
 
    /* try to find a exact format match first */
-   uint32_t format = translate_rs_format(blit_info->dst.format);
+   uint32_t format = translate_rs_format(blit_info->dst.format, ctx->screen->info->halti >= 5);
    /* When not resolving MSAA, but only doing a layout conversion, we can get
     * away with a fallback format of matching size.
     */
@@ -973,6 +973,7 @@ etna_emit_yuv_tiler_state_rs(struct etna_context *ctx, struct etna_yuv_config *c
    etna_yuv_emit_plane(ctx, config->dst, ETNA_PENDING_WRITE, VIVS_YUV_DEST_BASE, VIVS_YUV_DEST_STRIDE);
 
    /* configure RS */
+   etna_set_state(stream, VIVS_RS_CONFIG, 0);
    etna_set_state(stream, VIVS_RS_SOURCE_STRIDE, 0);
    etna_set_state(stream, VIVS_RS_CLEAR_CONTROL, 0);
 

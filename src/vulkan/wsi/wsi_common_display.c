@@ -296,10 +296,10 @@ wsi_display_parse_edid(struct wsi_display_connector *connector, drmModePropertyB
 
    char *make = di_info_get_make(info);
    char *model = di_info_get_model(info);
-   if (make && model) {
+   /* Per the spec, the name lives as long as the display, so allocate once. */
+   if (make && model && !metadata->display_name) {
       /* make + space + model + null terminator */
       int display_name_size = strlen(make) + strlen(model) + 2;
-      /* Per the spec, this string remains valid for the lifetime of the VkDisplayKHR. */
       metadata->display_name = vk_zalloc(connector->wsi->alloc,
             display_name_size, 8,
             VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE);
@@ -1295,33 +1295,45 @@ wsi_display_surface_get_support(VkIcdSurfaceBase *surface,
 static VkResult
 wsi_display_surface_get_capabilities(VkIcdSurfaceBase *surface_base,
                                      struct wsi_device *wsi_device,
-                                     VkSurfaceCapabilitiesKHR* caps)
+                                     VkSurfaceCapabilities2KHR* caps)
 {
    VkIcdSurfaceDisplay *surface = (VkIcdSurfaceDisplay *) surface_base;
    wsi_display_mode *mode = wsi_display_mode_from_handle(surface->displayMode);
 
-   caps->currentExtent.width = mode->hdisplay;
-   caps->currentExtent.height = mode->vdisplay;
+   caps->surfaceCapabilities.currentExtent.width = mode->hdisplay;
+   caps->surfaceCapabilities.currentExtent.height = mode->vdisplay;
 
-   caps->minImageExtent = (VkExtent2D) { 1, 1 };
-   caps->maxImageExtent = (VkExtent2D) {
+   caps->surfaceCapabilities.minImageExtent = (VkExtent2D) { 1, 1 };
+   caps->surfaceCapabilities.maxImageExtent = (VkExtent2D) {
       wsi_device->maxImageDimension2D,
       wsi_device->maxImageDimension2D,
    };
 
-   caps->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+   caps->surfaceCapabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 
-   caps->minImageCount = 2;
-   caps->maxImageCount = 0;
+   caps->surfaceCapabilities.minImageCount = 2;
+   caps->surfaceCapabilities.maxImageCount = 0;
 
-   caps->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-   caps->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-   caps->maxImageArrayLayers = 1;
-   caps->supportedUsageFlags = wsi_caps_get_image_usage();
+   caps->surfaceCapabilities.supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+   caps->surfaceCapabilities.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+   caps->surfaceCapabilities.maxImageArrayLayers = 1;
+   VkImageUsageFlags image_usage = wsi_caps_get_image_usage();
 
    VK_FROM_HANDLE(vk_physical_device, pdevice, wsi_device->pdevice);
    if (pdevice->supported_extensions.EXT_attachment_feedback_loop_layout)
-      caps->supportedUsageFlags |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+      image_usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+
+   VkSwapchainFlagsSurfaceCapabilitiesEXT *surface_caps = vk_find_struct(caps, SWAPCHAIN_FLAGS_SURFACE_CAPABILITIES_EXT);
+   if (surface_caps && pdevice->supported_extensions.EXT_multisampled_render_to_swapchain)
+      surface_caps->swapchainSupportedFlags |= VK_SWAPCHAIN_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
+
+   VkImageUsageFlags2CreateInfoKHR *usage2 =
+      vk_find_struct(caps->pNext, IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR);
+   if (usage2) {
+      usage2->usage = image_usage;
+   } else {
+      caps->surfaceCapabilities.supportedUsageFlags = image_usage;
+   }
 
    return VK_SUCCESS;
 }
@@ -1343,7 +1355,7 @@ wsi_display_surface_get_capabilities2(VkIcdSurfaceBase *icd_surface,
    VkResult result;
 
    result = wsi_display_surface_get_capabilities(icd_surface, wsi_device,
-                                                 &caps->surfaceCapabilities);
+                                                 caps);
    if (result != VK_SUCCESS)
       return result;
 
@@ -1432,14 +1444,14 @@ static const struct wsi_display_surface_format
  available_surface_formats[] = {
    {
       .surface_format = {
-         .format = VK_FORMAT_B8G8R8A8_SRGB,
+         .format = VK_FORMAT_B8G8R8A8_UNORM,
          .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
       },
       .drm_format = DRM_FORMAT_XRGB8888
    },
    {
       .surface_format = {
-         .format = VK_FORMAT_B8G8R8A8_UNORM,
+         .format = VK_FORMAT_B8G8R8A8_SRGB,
          .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
       },
       .drm_format = DRM_FORMAT_XRGB8888
@@ -2225,14 +2237,14 @@ wsi_display_acquire_next_image(struct wsi_swapchain *drv_chain,
          wsi_display_debug("image %d state %d\n", i, chain->images[i].state);
       }
 
-      if (ret == ETIMEDOUT) {
+      if (ret == thrd_timedout) {
          result = VK_TIMEOUT;
          goto done;
       }
 
       ret = wsi_display_wait_for_event(wsi, timeout);
 
-      if (ret && ret != ETIMEDOUT) {
+      if (ret && ret != thrd_timedout) {
          result = VK_ERROR_SURFACE_LOST_KHR;
          wsi_display_surface_error(chain, result);
          goto done;
@@ -2557,7 +2569,7 @@ wsi_display_fence_wait(struct wsi_display_fence *fence, uint64_t timeout)
          break;
       }
 
-      if (ret == ETIMEDOUT) {
+      if (ret == thrd_timedout) {
          wsi_display_debug("%9lu fence %lu timeout\n",
                            pthread_self(), fence->sequence);
          result = VK_TIMEOUT;
@@ -2569,7 +2581,7 @@ wsi_display_fence_wait(struct wsi_display_fence *fence, uint64_t timeout)
       else
          ret = wsi_display_wait_for_event(fence->wsi, timeout);
 
-      if (ret && ret != ETIMEDOUT) {
+      if (ret && ret != thrd_timedout) {
          wsi_display_debug("%9lu fence %lu error\n",
                            pthread_self(), fence->sequence);
          result = VK_ERROR_DEVICE_LOST;
@@ -3490,6 +3502,7 @@ wsi_display_surface_create_swapchain(
                                       create_info,
                                       drm_format,
                                       &chain->images[image]);
+      const bool image_inited = result == VK_SUCCESS;
 
       /* Check that we could actually possibly atomic commit to this plane. This
        * catches cases where the swapchain exceeds some limits of the hardware
@@ -3513,6 +3526,9 @@ wsi_display_surface_create_swapchain(
       }
 
       if (result != VK_SUCCESS) {
+         if (image_inited)
+            wsi_display_image_finish(&chain->base, &chain->images[image]);
+
          while (image > 0) {
             --image;
             wsi_display_image_finish(&chain->base,

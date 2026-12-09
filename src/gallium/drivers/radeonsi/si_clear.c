@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "gfx/si_gfx.h"
 #include "si_pipe.h"
-#include "sid.h"
 #include "util/format/u_format.h"
 #include "util/u_pack_color.h"
 #include "util/u_surface.h"
@@ -773,9 +773,11 @@ static void si_fast_clear(struct si_context *sctx, unsigned *buffers,
          /* Enable TC-compatible HTILE. */
          zstex->enable_tc_compatible_htile_next_clear = false;
          zstex->tc_compatible_htile = true;
+         zstex->stencil_clear_value[0] = 0;
 
          /* Update the framebuffer state to reflect the change. */
          sctx->framebuffer.DB_has_shader_readable_metadata = true;
+         sctx->framebuffer.DB_meta_pipe_misaligned = zstex->htile_pipe_misaligned;
          sctx->framebuffer.dirty_zsbuf = true;
          si_mark_atom_dirty(sctx, &sctx->atoms.s.framebuffer);
 
@@ -906,7 +908,7 @@ static void si_fast_clear(struct si_context *sctx, unsigned *buffers,
    if (num_clears) {
       si_barrier_before_image_fast_clear(sctx, clear_types);
       si_execute_clears(sctx, info, num_clears, sctx->render_cond_enabled);
-      si_barrier_after_image_fast_clear(sctx);
+      si_barrier_after_image_fast_clear(sctx, clear_types);
    }
 }
 
@@ -1053,7 +1055,7 @@ static void gfx6_clear(struct pipe_context *ctx, unsigned buffers,
       /* TODO: This hack fixes dEQP-GLES[23].functional.fragment_ops.random.* on Navi31.
        * The root cause is unknown.
        */
-      if (sctx->gfx_level == GFX11 || sctx->gfx_level == GFX11_5)
+      if (sctx->gfx_level >= GFX11 && sctx->gfx_level < GFX12)
          si_set_barrier_flags(sctx, SI_BARRIER_SYNC_VS);
    }
 
@@ -1246,7 +1248,7 @@ bool si_compute_fast_clear_image(struct si_context *sctx, struct pipe_resource *
    assert(num_clears <= ARRAY_SIZE(info));
    si_barrier_before_image_fast_clear(sctx, clear_types);
    si_execute_clears(sctx, info, num_clears, render_condition_enable);
-   si_barrier_after_image_fast_clear(sctx);
+   si_barrier_after_image_fast_clear(sctx, clear_types);
    return true;
 }
 

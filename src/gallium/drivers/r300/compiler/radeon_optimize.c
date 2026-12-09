@@ -77,9 +77,7 @@ copy_propagate_scan_read(void *data, struct rc_instruction *inst, struct rc_src_
       return;
    }
 
-   /* These instructions cannot read from the constants file.
-    * see radeonTransformTEX()
-    */
+   /* Texture instructions cannot read from the constants file. */
    if (reader_data->Writer->U.I.SrcReg[0].File != RC_FILE_TEMPORARY &&
        reader_data->Writer->U.I.SrcReg[0].File != RC_FILE_INPUT &&
        reader_data->Writer->U.I.SrcReg[0].File != RC_FILE_NONE &&
@@ -688,6 +686,10 @@ peephole_mul_omod(struct radeon_compiler *c, struct rc_instruction *inst_mul,
       }
 
       if (inst_mul->U.I.SrcReg[i].File == RC_FILE_TEMPORARY) {
+         /* The output modifier cannot apply source modifiers to the result. */
+         if (inst_mul->U.I.SrcReg[i].Abs || inst_mul->U.I.SrcReg[i].Negate)
+            return 0;
+
          if (temp_index != -1) {
             /* The instruction has two temp sources */
             return 0;
@@ -1374,7 +1376,8 @@ copy_propagate_constant_swizzle(struct radeon_compiler *c, struct rc_instruction
             }
             struct rc_src_register new_src = cur->U.I.SrcReg[src];
             new_src.Swizzle = new_swizzle;
-            new_src.Negate ^= negate;
+            if (!new_src.Abs)
+               new_src.Negate ^= negate;
             if (!c->SwizzleCaps->IsNative(cur->U.I.Opcode, new_src))
                continue;
 

@@ -1,4 +1,6 @@
 /*
+ * Copyright © 2026 NXP
+ *
  * Copyright © 2023 Collabora, Ltd.
  * SPDX-License-Identifier: MIT
  */
@@ -53,8 +55,19 @@ struct panthor_kmod_vm {
       /* Lock protecting VA allocation/freeing. */
       simple_mtx_t lock;
 
-      /* VA heap used to automatically assign a VA. */
-      struct util_vma_heap heap;
+      /* VA heap used to automatically assign a VA for non executable buffers.
+       * This heap is prefered when there's space left, but we fallback to
+       * the "any" heap otherwise.
+       */
+      struct {
+         struct util_vma_heap heap;
+         uint64_t start;
+      } no_exec;
+
+      /* VA heap used to automatically assign a VA for any kind of buffer. */
+      struct {
+         struct util_vma_heap heap;
+      } any;
 
       /* VA ranges to garbage collect. */
       struct list_head gc_list;
@@ -85,6 +98,7 @@ struct panthor_kmod_dev {
    struct {
       struct drm_panthor_gpu_info gpu;
       struct drm_panthor_csif_info csif;
+      struct drm_panthor_mmu_info mmu;
       struct drm_panthor_timestamp_info timestamp;
       struct drm_panthor_group_priorities_info group_priorities;
    } props;
@@ -161,6 +175,8 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
       .tiler_features = panthor_dev->props.gpu.tiler_features,
       .mem_features = panthor_dev->props.gpu.mem_features,
       .mmu_features = panthor_dev->props.gpu.mmu_features,
+      .pgsize_bitmap = panthor_dev->props.mmu.page_size_bitmap,
+      .l2_features = panthor_dev->props.gpu.l2_features,
 
       /* This register does not exist because AFBC is no longer optional. */
       .afbc_features = 0,
@@ -192,6 +208,9 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
       props->supported_bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
    }
 
+   if (pan_kmod_driver_version_at_least(&panthor_dev->base.driver, 1, 9))
+      props->supported_vm_op_flags |= PAN_KMOD_VM_OP_OP_MAP_SPARSE;
+
    static_assert(sizeof(props->texture_features) ==
                     sizeof(panthor_dev->props.gpu.texture_features),
                  "Mismatch in texture_features array size");
@@ -203,7 +222,8 @@ panthor_dev_query_props(struct panthor_kmod_dev *panthor_dev)
 }
 
 static struct pan_kmod_dev *
-panthor_kmod_dev_create(int fd, uint32_t flags, drmVersionPtr version,
+panthor_kmod_dev_create(int fd, uint32_t flags,
+                        const struct pan_kmod_driver *drv_info,
                         const struct pan_kmod_allocator *allocator)
 {
    struct panthor_kmod_dev *panthor_dev =
@@ -238,7 +258,23 @@ panthor_kmod_dev_create(int fd, uint32_t flags, drmVersionPtr version,
       goto err_free_dev;
    }
 
-   if (version->version_major > 1 || version->version_minor >= 1) {
+   if (pan_kmod_driver_version_at_least(drv_info, 1, 9)) {
+      query = (struct drm_panthor_dev_query){
+         .type = DRM_PANTHOR_DEV_QUERY_MMU_INFO,
+         .size = sizeof(panthor_dev->props.mmu),
+         .pointer = (uint64_t)(uintptr_t)&panthor_dev->props.mmu,
+      };
+
+      ret = pan_kmod_ioctl(fd, DRM_IOCTL_PANTHOR_DEV_QUERY, &query);
+      if (ret) {
+         mesa_loge("DRM_IOCTL_PANTHOR_DEV_QUERY failed (err=%d)", errno);
+         goto err_free_dev;
+      }
+   } else {
+      panthor_dev->props.mmu.page_size_bitmap = PAN_PGSIZE_4K | PAN_PGSIZE_2M;
+   }
+
+   if (pan_kmod_driver_version_at_least(drv_info, 1, 1)) {
       query = (struct drm_panthor_dev_query){
          .type = DRM_PANTHOR_DEV_QUERY_TIMESTAMP_INFO,
          .size = sizeof(panthor_dev->props.timestamp),
@@ -253,7 +289,7 @@ panthor_kmod_dev_create(int fd, uint32_t flags, drmVersionPtr version,
    }
 
    /* Map the LATEST_FLUSH_ID register at device creation time. */
-   if (version->version_major > 1 || version->version_minor >= 5) {
+   if (pan_kmod_driver_version_at_least(drv_info, 1, 5)) {
       struct drm_panthor_set_user_mmio_offset user_mmio_offset = {
          .offset = DRM_PANTHOR_USER_MMIO_OFFSET,
       };
@@ -272,7 +308,7 @@ panthor_kmod_dev_create(int fd, uint32_t flags, drmVersionPtr version,
       goto err_free_dev;
    }
 
-   if (version->version_major > 1 || version->version_minor >= 2) {
+   if (pan_kmod_driver_version_at_least(drv_info, 1, 2)) {
       query = (struct drm_panthor_dev_query){
          .type = DRM_PANTHOR_DEV_QUERY_GROUP_PRIORITIES_INFO,
          .size = sizeof(panthor_dev->props.group_priorities),
@@ -295,8 +331,8 @@ panthor_kmod_dev_create(int fd, uint32_t flags, drmVersionPtr version,
 
    assert(!ret);
 
-   pan_kmod_dev_init(&panthor_dev->base, fd, flags, version,
-                     &panthor_kmod_ops, allocator);
+   pan_kmod_dev_init(&panthor_dev->base, fd, flags, drv_info, &panthor_kmod_ops,
+                     allocator);
    panthor_dev_query_props(panthor_dev);
 
    return &panthor_dev->base;
@@ -407,7 +443,7 @@ panthor_kmod_bo_alloc(struct pan_kmod_dev *dev,
    return &bo->base;
 
 err_destroy_bo:
-   drmCloseBufferHandle(dev->fd, bo->base.handle);
+   drmCloseBufferHandle(dev->fd, req.handle);
 err_free_bo:
    pan_kmod_dev_free(dev, bo);
    return NULL;
@@ -793,10 +829,18 @@ panthor_kmod_vm_create(struct pan_kmod_dev *dev, uint32_t flags,
    }
 
    if (flags & PAN_KMOD_VM_FLAG_AUTO_VA) {
+      uint64_t user_va_end = user_va_start + user_va_range;
+      uint64_t any_heap_va_end = MIN2(user_va_end,
+                                      ALIGN_POT(user_va_start + 1, 1ull << 32));
+
       simple_mtx_init(&panthor_vm->auto_va.lock, mtx_plain);
       list_inithead(&panthor_vm->auto_va.gc_list);
-      util_vma_heap_init(&panthor_vm->auto_va.heap, user_va_start,
-                         user_va_range);
+
+      util_vma_heap_init(&panthor_vm->auto_va.any.heap, user_va_start,
+                         any_heap_va_end - user_va_start);
+      panthor_vm->auto_va.no_exec.start = any_heap_va_end;
+      util_vma_heap_init(&panthor_vm->auto_va.no_exec.heap, any_heap_va_end,
+                         user_va_end - any_heap_va_end);
    }
 
    if (flags & PAN_KMOD_VM_FLAG_TRACK_ACTIVITY) {
@@ -818,7 +862,7 @@ panthor_kmod_vm_create(struct pan_kmod_dev *dev, uint32_t flags,
       goto err_destroy_sync;
    }
 
-   pan_kmod_vm_init(&panthor_vm->base, dev, req.id, flags, PAN_PGSIZE_4K | PAN_PGSIZE_2M);
+   pan_kmod_vm_init(&panthor_vm->base, dev, req.id, flags);
    return &panthor_vm->base;
 
 err_destroy_sync:
@@ -829,12 +873,22 @@ err_destroy_sync:
 
 err_free_vm:
    if (flags & PAN_KMOD_VM_FLAG_AUTO_VA) {
-      util_vma_heap_finish(&panthor_vm->auto_va.heap);
+      util_vma_heap_finish(&panthor_vm->auto_va.any.heap);
+      util_vma_heap_finish(&panthor_vm->auto_va.no_exec.heap);
       simple_mtx_destroy(&panthor_vm->auto_va.lock);
    }
 
    pan_kmod_dev_free(dev, panthor_vm);
    return NULL;
+}
+
+static struct util_vma_heap *
+select_heap_for_va(struct panthor_kmod_vm *vm, uint64_t va)
+{
+   if (va >= vm->auto_va.no_exec.start)
+      return &vm->auto_va.no_exec.heap;
+
+   return &vm->auto_va.any.heap;
 }
 
 static void
@@ -861,7 +915,7 @@ panthor_kmod_vm_collect_freed_vas(struct panthor_kmod_vm *vm)
       }
 
       list_del(&req->node);
-      util_vma_heap_free(&vm->auto_va.heap, req->va, req->size);
+      util_vma_heap_free(select_heap_for_va(vm, req->va), req->va, req->size);
       pan_kmod_dev_free(vm->base.dev, req);
    }
 }
@@ -888,28 +942,42 @@ panthor_kmod_vm_destroy(struct pan_kmod_vm *vm)
       list_for_each_entry_safe(struct panthor_kmod_va_collect, req,
                                &panthor_vm->auto_va.gc_list, node) {
          list_del(&req->node);
-         util_vma_heap_free(&panthor_vm->auto_va.heap, req->va, req->size);
+         util_vma_heap_free(select_heap_for_va(panthor_vm, req->va), req->va,
+                            req->size);
          pan_kmod_dev_free(vm->dev, req);
       }
-      util_vma_heap_finish(&panthor_vm->auto_va.heap);
+      util_vma_heap_finish(&panthor_vm->auto_va.any.heap);
+      util_vma_heap_finish(&panthor_vm->auto_va.no_exec.heap);
       simple_mtx_unlock(&panthor_vm->auto_va.lock);
       simple_mtx_destroy(&panthor_vm->auto_va.lock);
    }
 
+   pan_kmod_vm_cleanup(vm);
    pan_kmod_dev_free(vm->dev, panthor_vm);
 }
 
 static uint64_t
-panthor_kmod_vm_alloc_va(struct panthor_kmod_vm *panthor_vm, uint64_t size)
+panthor_kmod_vm_alloc_va(struct panthor_kmod_vm *panthor_vm,
+                         const struct pan_kmod_bo *bo, uint64_t size)
 {
-   uint64_t va;
+   uint64_t va = 0;
 
    assert(panthor_vm->base.flags & PAN_KMOD_VM_FLAG_AUTO_VA);
 
    simple_mtx_lock(&panthor_vm->auto_va.lock);
    panthor_kmod_vm_collect_freed_vas(panthor_vm);
-   va = util_vma_heap_alloc(&panthor_vm->auto_va.heap, size,
-      pan_choose_gpu_va_alignment(&panthor_vm->base, size));
+
+   if (!(bo->flags & PAN_KMOD_BO_FLAG_EXECUTABLE)) {
+      va = util_vma_heap_alloc(
+         &panthor_vm->auto_va.no_exec.heap, size,
+         pan_choose_gpu_va_alignment(&panthor_vm->base, size));
+   }
+
+   if (!va) {
+      va = util_vma_heap_alloc(
+         &panthor_vm->auto_va.any.heap, size,
+         pan_choose_gpu_va_alignment(&panthor_vm->base, size));
+   }
    simple_mtx_unlock(&panthor_vm->auto_va.lock);
 
    return va;
@@ -922,7 +990,7 @@ panthor_kmod_vm_free_va(struct panthor_kmod_vm *panthor_vm, uint64_t va,
    assert(panthor_vm->base.flags & PAN_KMOD_VM_FLAG_AUTO_VA);
 
    simple_mtx_lock(&panthor_vm->auto_va.lock);
-   util_vma_heap_free(&panthor_vm->auto_va.heap, va, size);
+   util_vma_heap_free(select_heap_for_va(panthor_vm, va), va, size);
    simple_mtx_unlock(&panthor_vm->auto_va.lock);
 }
 
@@ -990,7 +1058,7 @@ panthor_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
           ops[i].va.size)
          va_collect_cnt++;
 
-      syncop_cnt += ops[i].syncs.count;
+      syncop_cnt += ops[i].signal.count + ops[i].wait.count;
    }
 
    /* Pre-allocate the VA collection nodes. */
@@ -1062,6 +1130,18 @@ panthor_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
          };
       }
 
+      for (uint32_t j = 0; j < ops[i].signal.count; j++) {
+         sync_ops[syncop_ptr++] = (struct drm_panthor_sync_op){
+            .flags = DRM_PANTHOR_SYNC_OP_SIGNAL |
+                     (!ops[i].signal.array[j].point
+                         ? DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ
+                         : DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ),
+            .handle = ops[i].signal.array[j].handle,
+            .timeline_value = ops[i].signal.array[j].point,
+         };
+      }
+      op_sync_cnt += ops[i].signal.count;
+
       if (mode == PAN_KMOD_VM_OP_MODE_DEFER_TO_NEXT_IDLE_POINT) {
          op_sync_cnt++;
          sync_ops[syncop_ptr++] = (struct drm_panthor_sync_op){
@@ -1086,17 +1166,17 @@ panthor_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
          }
       }
 
-      for (uint32_t j = 0; j < ops[i].syncs.count; j++) {
+      for (uint32_t j = 0; j < ops[i].wait.count; j++) {
          sync_ops[syncop_ptr++] = (struct drm_panthor_sync_op){
-            .flags = (ops[i].syncs.array[j].type == PAN_KMOD_SYNC_TYPE_WAIT
-                         ? DRM_PANTHOR_SYNC_OP_WAIT
-                         : DRM_PANTHOR_SYNC_OP_SIGNAL) |
-                     DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ,
-            .handle = ops[i].syncs.array[j].handle,
-            .timeline_value = ops[i].syncs.array[j].point,
+            .flags = DRM_PANTHOR_SYNC_OP_WAIT |
+                     (!ops[i].wait.array[j].point
+                         ? DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ
+                         : DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_TIMELINE_SYNCOBJ),
+            .handle = ops[i].wait.array[j].handle,
+            .timeline_value = ops[i].wait.array[j].point,
          };
       }
-      op_sync_cnt += ops[i].syncs.count;
+      op_sync_cnt += ops[i].wait.count;
 
       bind_ops[i].syncs = (struct drm_panthor_obj_array)DRM_PANTHOR_OBJ_ARRAY(
          op_sync_cnt, op_sync_cnt ? &sync_ops[syncop_ptr - op_sync_cnt] : NULL);
@@ -1104,12 +1184,14 @@ panthor_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
       if (ops[i].type == PAN_KMOD_VM_OP_TYPE_MAP) {
          bind_ops[i].flags = DRM_PANTHOR_VM_BIND_OP_TYPE_MAP;
          bind_ops[i].size = ops[i].va.size;
-         bind_ops[i].bo_handle = ops[i].map.bo->handle;
-         bind_ops[i].bo_offset = ops[i].map.bo_offset;
+         if (!(ops[i].flags & PAN_KMOD_VM_OP_OP_MAP_SPARSE)) {
+            bind_ops[i].bo_handle = ops[i].map.bo->handle;
+            bind_ops[i].bo_offset = ops[i].map.bo_offset;
+         }
 
          if (ops[i].va.start == PAN_KMOD_VM_MAP_AUTO_VA) {
-            bind_ops[i].va =
-               panthor_kmod_vm_alloc_va(panthor_vm, bind_ops[i].size);
+            bind_ops[i].va = panthor_kmod_vm_alloc_va(panthor_vm, ops[i].map.bo,
+                                                      bind_ops[i].size);
             if (!bind_ops[i].va) {
                mesa_loge("VA allocation failed");
                ret = -1;
@@ -1119,13 +1201,18 @@ panthor_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
             bind_ops[i].va = ops[i].va.start;
          }
 
-         if (ops[i].map.bo->flags & PAN_KMOD_BO_FLAG_EXECUTABLE)
-            bind_ops[i].flags |= DRM_PANTHOR_VM_BIND_OP_MAP_READONLY;
-         else
-            bind_ops[i].flags |= DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC;
+         if (!(ops[i].flags & PAN_KMOD_VM_OP_OP_MAP_SPARSE)) {
+            if (ops[i].map.bo->flags & PAN_KMOD_BO_FLAG_EXECUTABLE)
+               bind_ops[i].flags |= DRM_PANTHOR_VM_BIND_OP_MAP_READONLY;
+            else
+               bind_ops[i].flags |= DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC;
 
-         if (ops[i].map.bo->flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)
-            bind_ops[i].flags |= DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED;
+            if (ops[i].map.bo->flags & PAN_KMOD_BO_FLAG_GPU_UNCACHED)
+               bind_ops[i].flags |= DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED;
+         } else {
+            bind_ops[i].flags |= DRM_PANTHOR_VM_BIND_OP_MAP_NOEXEC;
+            bind_ops[i].flags |= DRM_PANTHOR_VM_BIND_OP_MAP_SPARSE;
+         }
 
       } else if (ops[i].type == PAN_KMOD_VM_OP_TYPE_UNMAP) {
          bind_ops[i].flags = DRM_PANTHOR_VM_BIND_OP_TYPE_UNMAP;
@@ -1137,6 +1224,10 @@ panthor_kmod_vm_bind(struct pan_kmod_vm *vm, enum pan_kmod_vm_op_mode mode,
       }
    }
 
+   /* Requests with no VM_BIND updates may be emitted as SYNC_ONLY. Such
+    * operations require at least one sync object, otherwise the kernel
+    * rejects the VM_BIND ioctl.
+    */
    ret = pan_kmod_ioctl(vm->dev->fd, DRM_IOCTL_PANTHOR_VM_BIND, &req);
    if (ret)
       mesa_loge("DRM_IOCTL_PANTHOR_VM_BIND failed (err=%d)", errno);

@@ -9,13 +9,10 @@
 #include "nir.h"
 #include "nir_builder.h"
 #include "radv_descriptor_set.h"
-#include "radv_descriptors.h"
-#include "radv_device.h"
 #include "radv_nir.h"
 #include "radv_physical_device.h"
 #include "radv_shader.h"
 #include "radv_shader_args.h"
-#include "sid.h"
 
 typedef struct {
    enum amd_gfx_level gfx_level;
@@ -26,6 +23,7 @@ typedef struct {
    bool disable_aniso_single_level;
    bool has_image_load_dcc_bug;
    bool disable_tg4_trunc_coord;
+   bool has_desc_resource_level;
 
    const struct radv_shader_args *args;
    const struct radv_shader_info *info;
@@ -100,17 +98,24 @@ load_desc_ptr(nir_builder *b, lower_descriptors_state *state, unsigned set)
    }
 
    assert(state->args->descriptors[set].used);
-   return get_scalar_arg(b, 1, state->args->descriptors[set]);
+   nir_def *res = get_scalar_arg(b, 1, state->args->descriptors[set]);
+   nir_intrinsic_set_arg_num_lsb_zero(nir_def_as_intrinsic(res), 2);
+   return res;
 }
 
 static nir_def *
 load_heap_ptr(nir_builder *b, lower_descriptors_state *state, unsigned heap_idx)
 {
-   if (mesa_shader_stage_is_rt(b->shader->info.stage))
-      return nir_load_param(b, heap_idx == RADV_HEAP_RESOURCE ? RT_ARG_HEAP_RESOURCE : RT_ARG_HEAP_SAMPLER);
+   nir_def *res;
+   if (mesa_shader_stage_is_rt(b->shader->info.stage)) {
+      res = nir_load_param(b, heap_idx == RADV_HEAP_RESOURCE ? RT_ARG_HEAP_RESOURCE : RT_ARG_HEAP_SAMPLER);
+   } else {
+      assert(state->args->descriptors[heap_idx].used);
+      res = get_scalar_arg(b, 1, state->args->descriptors[heap_idx]);
+   }
 
-   assert(state->args->descriptors[heap_idx].used);
-   return get_scalar_arg(b, 1, state->args->descriptors[heap_idx]);
+   nir_intrinsic_set_arg_num_lsb_zero(nir_def_as_intrinsic(res), 2);
+   return res;
 }
 
 static void
@@ -174,7 +179,8 @@ load_inline_buffer_descriptor(nir_builder *b, lower_descriptors_state *state, ni
 {
    uint32_t desc[4];
 
-   ac_build_raw_buffer_descriptor(state->gfx_level, (uint64_t)state->address32_hi << 32, 0xffffffff, desc);
+   ac_build_raw_buffer_descriptor(state->gfx_level, state->has_desc_resource_level, (uint64_t)state->address32_hi << 32,
+                                  0xffffffff, desc);
 
    return nir_vec4(b, rsrc, nir_imm_int(b, desc[1]), nir_imm_int(b, desc[2]), nir_imm_int(b, desc[3]));
 }
@@ -694,21 +700,22 @@ lower_descriptors_instr(nir_builder *b, nir_instr *instr, void *_state)
 }
 
 bool
-radv_nir_lower_descriptors(nir_shader *shader, struct radv_device *device, const struct radv_shader_stage *stage)
+radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *compiler_info,
+                           const struct radv_shader_stage *stage)
 {
    bool progress = false;
-   const struct radv_physical_device *pdev = radv_device_physical(device);
 
    lower_descriptors_state state = {
-      .gfx_level = pdev->info.gfx_level,
-      .address32_hi = pdev->info.address32_hi,
-      .sampled_image_desc_size = radv_get_sampled_image_desc_size(pdev),
-      .combined_image_sampler_desc_size = radv_get_combined_image_sampler_desc_size(pdev),
-      .combined_image_sampler_offset = radv_get_combined_image_sampler_offset(pdev),
-      .disable_aniso_single_level = pdev->cache_key.disable_aniso_single_level,
-      .has_image_load_dcc_bug = pdev->info.compiler_info.has_image_load_dcc_bug,
-      .disable_tg4_trunc_coord =
-         !pdev->info.compiler_info.conformant_trunc_coord && !pdev->cache_key.disable_trunc_coord,
+      .gfx_level = compiler_info->ac->gfx_level,
+      .address32_hi = compiler_info->hw.address32_hi,
+      .sampled_image_desc_size = compiler_info->sampled_image_desc_size,
+      .combined_image_sampler_desc_size = compiler_info->combined_image_sampler_desc_size,
+      .combined_image_sampler_offset = compiler_info->combined_image_sampler_offset,
+      .disable_aniso_single_level =
+         compiler_info->key.disable_aniso_single_level && compiler_info->ac->gfx_level < GFX8,
+      .has_image_load_dcc_bug = compiler_info->ac->has_image_load_dcc_bug,
+      .disable_tg4_trunc_coord = !compiler_info->ac->conformant_trunc_coord && !compiler_info->key.disable_trunc_coord,
+      .has_desc_resource_level = compiler_info->ac->has_desc_resource_level,
       .args = &stage->args,
       .info = &stage->info,
       .layout = &stage->layout,

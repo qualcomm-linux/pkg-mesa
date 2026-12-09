@@ -5,12 +5,13 @@
  */
 
 #include "nir/radv_meta_nir.h"
-#include "radv_debug.h"
 #include "radv_entrypoints.h"
 #include "radv_formats.h"
 #include "radv_meta.h"
+#include "radv_tracepoints.h"
 
 #include "util/format_rgb9e5.h"
+#include "util/format_srgb.h"
 #include "vk_format.h"
 #include "vk_shader_module.h"
 
@@ -657,7 +658,8 @@ radv_get_htile_mask(struct radv_cmd_buffer *cmd_buffer, const struct radv_image 
          if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
             mask |= HTILE_ZS_CODE(.zmask = 0xF,
                                   .zdelta = 0x3F,
-                                  .zbase = 0x3FFF);
+                                  .zbase = 0x3FFF,
+                                  .unused = 0x3);
          }
          if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
             mask |= HTILE_ZS_CODE(.sr0 = 0x3,
@@ -1002,9 +1004,9 @@ radv_clear_dcc_comp_to_single(struct radv_cmd_buffer *cmd_buffer, struct radv_im
       width = u_minify(image->vk.extent.width, range->baseMipLevel + l);
       height = u_minify(image->vk.extent.height, range->baseMipLevel + l);
 
-      const VkImageViewUsageCreateInfo iview_usage_info = {
-         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-         .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+      const VkImageViewUsage2CreateInfoKHR iview_usage_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
+         .usage = VK_IMAGE_USAGE_2_STORAGE_BIT_KHR,
       };
 
       radv_image_view_init(&iview, device,
@@ -1496,6 +1498,11 @@ emit_clear(struct radv_cmd_buffer *cmd_buffer, const VkClearAttachment *clear_at
       if (ds_att->format == VK_FORMAT_UNDEFINED)
          return;
 
+      /* Ignore aspects that have no effects. */
+      aspects &= render->ds_att_aspects;
+      if (!aspects)
+         return;
+
       VkClearDepthStencilValue clear_value = clear_att->clearValue.depthStencil;
 
       assert(aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
@@ -1515,10 +1522,10 @@ emit_clear(struct radv_cmd_buffer *cmd_buffer, const VkClearAttachment *clear_at
       }
 
       if (can_fast_clear_depth && can_fast_clear_stencil) {
-         radv_fast_clear_depth(cmd_buffer, ds_att->iview, clear_att->clearValue.depthStencil, clear_att->aspectMask,
+         radv_fast_clear_depth(cmd_buffer, ds_att->iview, clear_att->clearValue.depthStencil, aspects,
                                pre_flush, post_flush);
       } else if (!can_fast_clear_depth && !can_fast_clear_stencil) {
-         emit_depthstencil_clear(cmd_buffer, clear_att->clearValue.depthStencil, clear_att->aspectMask, clear_rect,
+         emit_depthstencil_clear(cmd_buffer, clear_att->clearValue.depthStencil, aspects, clear_rect,
                                  view_mask);
       } else {
          if (can_fast_clear_depth) {
@@ -1596,6 +1603,8 @@ radv_cmd_buffer_clear_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
 
    radv_suspend_conditional_rendering(cmd_buffer);
 
+   radv_utrace_begin_clear_rendering(cmd_buffer);
+
    radv_meta_begin_rendering(cmd_buffer);
 
    assert(render->color_att_count == pRenderingInfo->colorAttachmentCount);
@@ -1638,6 +1647,8 @@ radv_cmd_buffer_clear_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
    radv_meta_end_rendering(cmd_buffer);
    cmd_buffer->state.flush_bits |= post_flush;
 
+   radv_utrace_end_clear_rendering(cmd_buffer);
+
    radv_resume_conditional_rendering(cmd_buffer);
 }
 
@@ -1651,10 +1662,10 @@ radv_clear_image_layer(struct radv_cmd_buffer *cmd_buffer, struct radv_image *im
    uint32_t width = u_minify(image->vk.extent.width, range->baseMipLevel + level);
    uint32_t height = u_minify(image->vk.extent.height, range->baseMipLevel + level);
 
-   const VkImageViewUsageCreateInfo iview_usage_info = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-      .usage = (vk_format_is_color(format) ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-                                           : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT),
+   const VkImageViewUsage2CreateInfoKHR iview_usage_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
+      .usage = (vk_format_is_color(format) ? VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR
+                                           : VK_IMAGE_USAGE_2_DEPTH_STENCIL_ATTACHMENT_BIT_KHR),
    };
 
    radv_image_view_init(&iview, device,
@@ -1741,9 +1752,9 @@ radv_fast_clear_range(struct radv_cmd_buffer *cmd_buffer, struct radv_image *ima
    struct radv_image_view iview;
    bool fast_cleared = false;
 
-   const VkImageViewUsageCreateInfo iview_usage_info = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-      .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+   const VkImageViewUsage2CreateInfoKHR iview_usage_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
+      .usage = VK_IMAGE_USAGE_2_STORAGE_BIT_KHR,
    };
 
    radv_image_view_init(&iview, device,
@@ -1816,6 +1827,15 @@ radv_cmd_clear_image(struct radv_cmd_buffer *cmd_buffer, struct radv_image *imag
       internal_clear_value.color = clear_value->color;
    else
       internal_clear_value.depthStencil = clear_value->depthStencil;
+
+   if (cs && vk_format_is_srgb(image->vk.format)) {
+      format = vk_format_no_srgb(image->vk.format);
+
+      for (unsigned i = 0; i < 3; i++) {
+         internal_clear_value.color.float32[i] =
+            util_format_linear_to_srgb_float(internal_clear_value.color.float32[i]);
+      }
+   }
 
    if (format == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) {
       if (cs ? !radv_is_storage_image_format_supported(pdev, format)

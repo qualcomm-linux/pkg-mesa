@@ -52,6 +52,7 @@ get_dynamic_state_groups(BITSET_WORD *dynamic,
    if (groups & MESA_VK_GRAPHICS_STATE_INPUT_ASSEMBLY_BIT) {
       BITSET_SET(dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
       BITSET_SET(dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+      BITSET_SET(dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX);
    }
 
    if (groups & MESA_VK_GRAPHICS_STATE_TESSELLATION_BIT) {
@@ -1024,16 +1025,20 @@ vk_color_blend_state_init(struct vk_color_blend_state *cb,
    cb->logic_op_enable = cb_info->logicOpEnable;
    cb->logic_op = cb_info->logicOp;
 
-   assert(cb_info->attachmentCount <= MESA_VK_MAX_COLOR_ATTACHMENTS);
-   cb->attachment_count = cb_info->attachmentCount;
-
-   /* Per spec, pAttachments is ignored if BLEND_ENABLES, BLEND_EQUATIONS,
-    * WRITE_MASKS, and BLEND_ADVANCED are all dynamic.
+   /* Per spec, attachmentCount and pAttachments are ignored if
+    * BLEND_ENABLES, BLEND_EQUATIONS, WRITE_MASKS, and BLEND_ADVANCED are all
+    * dynamic. BLEND_ADVANCED is implicitly dynamic when
+    * advancedBlendCoherentOperations is not enabled.
     */
    bool full_dynamic = IS_DYNAMIC(CB_BLEND_ENABLES) &&
                        IS_DYNAMIC(CB_BLEND_EQUATIONS) &&
                        IS_DYNAMIC(CB_WRITE_MASKS) &&
                        IS_DYNAMIC(CB_BLEND_ADVANCED);
+
+   if (!full_dynamic) {
+      assert(cb_info->attachmentCount <= MESA_VK_MAX_COLOR_ATTACHMENTS);
+      cb->attachment_count = cb_info->attachmentCount;
+   }
 
    /* Advanced blend state is ignored if CB_BLEND_ADVANCED is dynamic */
    const VkPipelineColorBlendAdvancedStateCreateInfoEXT *advanced = NULL;
@@ -1042,9 +1047,8 @@ vk_color_blend_state_init(struct vk_color_blend_state *cb,
          PIPELINE_COLOR_BLEND_ADVANCED_STATE_CREATE_INFO_EXT);
    }
 
-   for (uint32_t a = 0; a < cb_info->attachmentCount; a++) {
-      const VkPipelineColorBlendAttachmentState *att =
-         full_dynamic ? NULL : &cb_info->pAttachments[a];
+   for (uint32_t a = 0; a < cb->attachment_count; a++) {
+      const VkPipelineColorBlendAttachmentState *att = &cb_info->pAttachments[a];
 
       cb->attachments[a] = (struct vk_color_blend_attachment_state) {
          .blend_enable = IS_DYNAMIC(CB_BLEND_ENABLES) || att->blendEnable,
@@ -1069,7 +1073,8 @@ vk_color_blend_state_init(struct vk_color_blend_state *cb,
       vk_find_struct_const(cb_info->pNext, PIPELINE_COLOR_WRITE_CREATE_INFO_EXT);
    if (!IS_DYNAMIC(CB_COLOR_WRITE_ENABLES) && cw_info != NULL) {
       uint8_t color_write_enables = 0;
-      assert(cb_info->attachmentCount == cw_info->attachmentCount);
+      assert(full_dynamic ||
+             cb_info->attachmentCount == cw_info->attachmentCount);
       for (uint32_t a = 0; a < cw_info->attachmentCount; a++) {
          if (cw_info->pColorWriteEnables[a])
             color_write_enables |= BITFIELD_BIT(a);
@@ -1818,10 +1823,12 @@ vk_graphics_pipeline_state_fill(const struct vk_device *device,
    const VkPipelineFragmentShadingRateStateCreateInfoKHR *fsr_info =
       vk_find_struct_const(info->pNext, PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR);
 
-   const VkRenderingInputAttachmentIndexInfoKHR *ial_info =
-      !driver_rp ? vk_get_pipeline_rendering_ial_info(info)
-                 : vk_find_struct_const(
-                      info->pNext, RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR);
+   const VkRenderingInputAttachmentIndexInfoKHR *ial_info = NULL;
+   if (needs & MESA_VK_GRAPHICS_STATE_INPUT_ATTACHMENT_MAP_BIT) {
+      ial_info = !driver_rp ? vk_get_pipeline_rendering_ial_info(info)
+                            : vk_find_struct_const(
+                                info->pNext, RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR);
+   }
 
    const VkRenderingAttachmentLocationInfoKHR *cal_info =
       vk_find_struct_const(info->pNext, RENDERING_ATTACHMENT_LOCATION_INFO_KHR);
@@ -1874,6 +1881,26 @@ vk_graphics_pipeline_state_fill(const struct vk_device *device,
                                                   ms_info, sl_info);
    }
 
+   /* VK_EXT_rasterization_order_attachment_access */
+   if (needs & MESA_VK_GRAPHICS_STATE_COLOR_BLEND_BIT) {
+      if (cb_info && (cb_info->flags &
+          VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT)) {
+         state->rasterization_order_access |= VK_IMAGE_ASPECT_COLOR_BIT;
+      }
+   }
+   if (needs & MESA_VK_GRAPHICS_STATE_DEPTH_STENCIL_BIT) {
+      if (ds_info) {
+         if (ds_info->flags &
+             VK_PIPELINE_DEPTH_STENCIL_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_DEPTH_ACCESS_BIT_EXT) {
+            state->rasterization_order_access |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         }
+         if (ds_info->flags &
+             VK_PIPELINE_DEPTH_STENCIL_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_STENCIL_ACCESS_BIT_EXT) {
+            state->rasterization_order_access |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         }
+      }
+   }
+
    return VK_SUCCESS;
 }
 
@@ -1893,6 +1920,7 @@ vk_graphics_pipeline_state_merge(struct vk_graphics_pipeline_state *dst,
 
    dst->pipeline_flags |= src->pipeline_flags;
    dst->feedback_loop_not_input_only |= src->feedback_loop_not_input_only;
+   dst->rasterization_order_access |= src->rasterization_order_access;
 
    /* Render pass state needs special care because a render pass state may be
     * incomplete (view mask only).  See vk_render_pass_state_init().
@@ -1988,6 +2016,7 @@ vk_graphics_pipeline_state_copy(const struct vk_device *device,
    state->pipeline_flags = old_state->pipeline_flags;
    state->feedback_loop_not_input_only =
       old_state->feedback_loop_not_input_only;
+   state->rasterization_order_access = old_state->rasterization_order_access;
 
    vk_graphics_pipeline_state_validate(state);
    return VK_SUCCESS;
@@ -2110,6 +2139,8 @@ vk_dynamic_graphics_state_fill(struct vk_dynamic_graphics_state *dyn,
     * sure the dynamic state is reset to 0 when feedback loop state is static.
     */
    dyn->feedback_loops = 0;
+
+   dyn->rasterization_order_access = p->rasterization_order_access;
 
    get_dynamic_state_groups(dyn->set, groups);
 
@@ -2369,6 +2400,11 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
 
    COPY_IF_SET(ATTACHMENT_FEEDBACK_LOOP_ENABLE, feedback_loops);
 
+   /* rasterization_order_access is not dynamic state, so propagate it
+    * unconditionally when copying (e.g., secondary command buffer execution).
+    */
+   dst->rasterization_order_access |= src->rasterization_order_access;
+
 #undef IS_SET_IN_SRC
 #undef MARK_DIRTY
 #undef COPY_MEMBER
@@ -2480,6 +2516,20 @@ vk_cmd_set_vertex_binding_strides2(struct vk_command_buffer *cmd,
    }
 }
 
+void
+vk_cmd_set_index_buffer_type(struct vk_command_buffer *cmd,
+                             VkIndexType index_type)
+{
+   struct vk_dynamic_graphics_state *dyn = &cmd->dynamic_graphics_state;
+
+   /* From the Vulkan 1.4.348 spec, vkCmdSetPrimitiveRestartIndexEXT():
+    *
+    *    "Binding an index buffer invalidates the custom index value."
+    */
+   SET_DYN_VALUE(dyn, IA_PRIMITIVE_RESTART_INDEX,
+                 ia.primitive_restart_index, vk_index_to_restart(index_type));
+}
+
 VKAPI_ATTR void VKAPI_CALL
 vk_common_CmdSetPrimitiveTopology(VkCommandBuffer commandBuffer,
                                   VkPrimitiveTopology primitiveTopology)
@@ -2500,6 +2550,17 @@ vk_common_CmdSetPrimitiveRestartEnable(VkCommandBuffer commandBuffer,
 
    SET_DYN_BOOL(dyn, IA_PRIMITIVE_RESTART_ENABLE,
                 ia.primitive_restart_enable, primitiveRestartEnable);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+vk_common_CmdSetPrimitiveRestartIndexEXT(VkCommandBuffer commandBuffer,
+                                         uint32_t primitiveRestartIndex)
+{
+   VK_FROM_HANDLE(vk_command_buffer, cmd, commandBuffer);
+   struct vk_dynamic_graphics_state *dyn = &cmd->dynamic_graphics_state;
+
+   SET_DYN_VALUE(dyn, IA_PRIMITIVE_RESTART_INDEX,
+                 ia.primitive_restart_index, primitiveRestartIndex);
 }
 
 VKAPI_ATTR void VKAPI_CALL

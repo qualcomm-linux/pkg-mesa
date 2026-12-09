@@ -737,14 +737,12 @@ fd_set_global_binding(struct pipe_context *pctx, unsigned first, unsigned count,
                                 struct pipe_resource *, i) = NULL;
    }
 
-   for (unsigned i = first; i < first + count; ++i) {
+   for (unsigned i = 0; i < count; ++i) {
       struct pipe_resource **res = util_dynarray_element(&ctx->global_bindings,
                                                          struct pipe_resource *,
                                                          first + i);
       if (prscs && prscs[i]) {
          pipe_resource_reference(res, prscs[i]);
-
-         prscs[i]->bind |= FD_BIND_GLOBAL_BUFFER;
 
          struct fd_resource *rsc = fd_resource(prscs[i]);
          uint32_t offset = *handles[i];
