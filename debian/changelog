@@ -1,3 +1,13 @@
+mesa (26.1.6-1~bpo13+1+qli1) trixie-backports; urgency=medium
+
+  [ Sai Sumanth Sadhula ]
+  * Backport patch for Adreno X2-45 support from upstream mesa merge request
+    #46961
+  * Backport patch for Adreno X2-85 support from upstream mesa merge request
+    #44710
+
+ -- Maintainers.pkg-mesa <Maintainers.pkg-mesa@qualcomm.com>  Wed, 09 Dec 2026 15:53:13 +0530
+
 mesa (26.1.6-1~bpo13+1) trixie-backports; urgency=medium
 
   [ Dylan Aïssi ]
