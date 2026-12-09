@@ -1,3 +1,13 @@
+mesa (26.2.8-2+qli1) unstable; urgency=medium
+
+  [ Sai Sumanth Sadhula ]
+  * Backport patch for Adreno X2-45 support from upstream mesa merge request
+    #46961
+  * Backport patch for Adreno X2-85 support from upstream mesa merge request
+    #44710
+
+ -- Maintainers.pkg-mesa <Maintainers.pkg-mesa@qualcomm.com>  Wed, 09 Dec 2026 15:53:13 +0530
+
 mesa (26.2.8-2) unstable; urgency=medium
 
   * rules: Re-enable gles1, toolkits are still not ready to fully drop it.
