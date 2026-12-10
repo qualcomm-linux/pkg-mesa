@@ -1,0 +1,28 @@
+From: Lakshman Chandu Kondreddy <lkondred@qti.qualcomm.com>
+Date: Tue, 22 Sep 2026 20:45:08 +0530
+Subject: freedreno: Add chip-id support for Adreno X2-85
+
+Enable basic functionality of Adreno X2-85 in freedreno.
+Verified weston,glmark2-es2-wayland and vkmark.
+
+Signed-off-by: Lakshman Chandu Kondreddy <lkondred@qti.qualcomm.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44710>
+Origin: https://gitlab.freedesktop.org/mesa/mesa/-/commit/d09fa965f9055efea5f0d3c162a76e567329c485.patch
+Forwarded: https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/44710
+Signed-off-by: Agathe Porte <agathe.porte@oss.qualcomm.com>
+---
+ src/freedreno/common/freedreno_devices.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index c59a1fd..98a97d9 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1445,6 +1445,7 @@ add_gpus([
+ 
+ add_gpus([
+         GPUId(chip_id=0xffff44070031, name="Adreno (TM) X2-85"),
++        GPUId(chip_id=0xffff44060030, name="Adreno (TM) X2-85"),
+     ], A6xxGPUInfo(
+         CHIP.A8XX,
+         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2],
