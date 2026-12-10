@@ -1,12 +1,13 @@
-mesa (26.1.6-1~bpo13+1qli1~) UNRELEASED; urgency=medium
+mesa (26.1.6-1~bpo13+1qli1) trixie; urgency=medium
 
+  [ Agathe Porte ]
   * Update d/gbp.conf for qli trixie
   * Add myself as uploader for qli trixie
   * Import debian/patches/freedreno-common-Fix-X2-90-add-X2-85.patch from upstream
   * Import freedreno-Add-chip-id-support-for-Adreno-X2-85.patch from upstream
   * Import freedreno-Add-chip-id-support-for-Adreno-X2-45.patch from upstream
 
- -- Agathe Porte <agathe.porte@oss.qualcomm.com>  Thu, 10 Dec 2026 14:09:42 +0100
+ -- Debusine Action Bot <noreply@bot.invalid>  Thu, 10 Dec 2026 13:48:18 +0000
 
 mesa (26.1.6-1~bpo13+1) trixie-backports; urgency=medium
 
