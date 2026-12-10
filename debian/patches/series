@@ -2,3 +2,4 @@ path_max.diff
 src_glx_dri_common.h.diff
 freedreno-common-Fix-X2-90-add-X2-85.patch
 freedreno-Add-chip-id-support-for-Adreno-X2-85.patch
+freedreno-Add-chip-id-support-for-Adreno-X2-45.patch
