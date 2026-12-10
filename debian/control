@@ -2,7 +2,8 @@ Source: mesa
 Section: graphics
 Priority: optional
 Maintainer: Debian X Strike Force <debian-x@lists.debian.org>
-Uploaders: Andreas Boll <aboll@debian.org>
+Uploaders: Andreas Boll <aboll@debian.org>,
+           Agathe Porte <agathe.porte@oss.qualcomm.com>
 Standards-Version: 4.1.4
 Build-Depends:
  debhelper-compat (= 13),
