@@ -3,3 +3,4 @@ src_glx_dri_common.h.diff
 lp2143073.patch
 meson-check-TLSDESC-support-with-a-shared-library.patch
 freedreno-Add-chip-id-support-for-Adreno-X2-85.patch
+freedreno-Add-chip-id-support-for-Adreno-X2-45.patch
