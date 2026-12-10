@@ -1,3 +1,9 @@
+mesa (26.2.8-2qli1) UNRELEASED; urgency=medium
+
+  * Unreleased changes
+
+ -- Agathe Porte <agathe.porte@oss.qualcomm.com>  Thu, 10 Dec 2026 12:11:18 +0100
+
 mesa (26.2.8-2) unstable; urgency=medium
 
   * rules: Re-enable gles1, toolkits are still not ready to fully drop it.
