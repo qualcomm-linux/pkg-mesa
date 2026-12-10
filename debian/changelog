@@ -1,6 +1,5 @@
 mesa (26.2.8-2qli1~) UNRELEASED; urgency=medium
 
-  * Unreleased changes
   * Update d/gbp.conf for QLI
   * Add myself as uploader for QLI
   * Import freedreno-Add-chip-id-support-for-Adreno-X2-85.patch from upstream
