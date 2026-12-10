@@ -1,11 +1,12 @@
-mesa (26.2.8-2qli1~) UNRELEASED; urgency=medium
+mesa (26.2.8-2qli1) forky; urgency=medium
 
+  [ Agathe Porte ]
   * Update d/gbp.conf for QLI
   * Add myself as uploader for QLI
   * Import freedreno-Add-chip-id-support-for-Adreno-X2-85.patch from upstream
   * Import freedreno-Add-chip-id-support-for-Adreno-X2-45.patch from upstream
 
- -- Agathe Porte <agathe.porte@oss.qualcomm.com>  Thu, 10 Dec 2026 12:33:34 +0100
+ -- Debusine Action Bot <noreply@bot.invalid>  Thu, 10 Dec 2026 13:26:20 +0000
 
 mesa (26.2.8-2) unstable; urgency=medium
 
